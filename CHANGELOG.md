@@ -13,6 +13,8 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
   - `dump` and lossy mzML encode refuse a zlib array whose block declares more than 30 distance codes (`InvalidData`), as zlib does; mzarc 0.4.0 accepted it when the extra codes were unused. Exact mzML archives store such a document unchanged.
 - **Licensing:**
   - `NOTICE` adds the libdeflate notice that zipir 0.3.1 carries for its decoding tables and loops.
+- **CI:**
+  - Runs on pull requests to `main` and on release tags, on Ubuntu and on macOS 15 (Apple Silicon) instead of `macos-latest`, whose newest image pool can run out of runners; a merge to `main` no longer repeats the pull request's run.
 - **CLI:**
   - `encode`, `decode`, `dump`, and `inspect` refuse an argument they do not read, a repeated option, an option before the input path, and a missing `-o` value, naming the argument. A misspelled flag such as `--lossyy`, `--intensity-quant=2048`, or a second `-o` used to be ignored silently.
   - `encode` refuses `--intensity-quant` without `--lossy`; `inspect` refuses `--json` with `--blocks`, and `--blocks` on an mzML archive; `decode` refuses `--verbose-timing` on an mzML archive. Each used to be ignored.
