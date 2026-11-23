@@ -56,6 +56,12 @@ max peaks per spectrum: 2339
 
 `small.bin` is the expected 220-byte Dump V1. The Pyteomics 5.0.1 reference converter wrote it, independently of `mzarc dump`, so it checks the native converter against an outside oracle. `tools/smoke_test.sh` compares `mzarc dump` output with it byte for byte, and checks that a dump of the fixture cut at byte 4,000 fails without replacing an existing destination.
 
+## edge.mzML and edge.bin
+
+`edge.mzML` is `small.mzML` with two changes: the first spectrum's retention time names its minute unit only by accession (`UO:0000031`, no `unitName`), and its intensity array holds 64-bit integers, the first above 2^53 (2^54 + 2^30 + 1). `edge.bin` is the 220-byte Dump V1 the Pyteomics 5.0.1 reference converter writes from it: a retention time of 90 seconds and an intensity rounded once to f32. `tools/smoke_test.sh` compares `mzarc dump` output with it byte for byte.
+
+The smoke test also derives two inputs from `small.mzML`: a malformed `charge state` beside the precursor m/z, which must still dump to exactly `small.bin`, and a retention time of `1e39` seconds, beyond the f32 range, which `mzarc dump` must refuse without replacing an existing destination.
+
 ## Adversarial corpus (test/adversarial/)
 
 The files were generated deterministically with seed 42. The generator is not part of this repository; the frozen bytes are the contract. All files use the same flat `RawSpectrum` dump format and feed directly into `mzarc encode`. `mzarc validate-adversarial test/adversarial/` round-trips every file in-memory.

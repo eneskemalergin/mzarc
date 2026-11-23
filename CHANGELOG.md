@@ -14,6 +14,14 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 - **Licensing:**
   - `NOTICE` adds the libdeflate notice that zipir 0.3.1 carries for its decoding tables and loops.
 
+### Fixed
+
+- **mzML input (`mzarc dump`):**
+  - Converts a retention time in minutes when the unit is named only by accession (`UO:0000031`), as the reference converter does; it used to be stored as seconds.
+  - Keeps the precursor m/z when another field of the selected ion, such as `charge state`, is malformed; it used to be written as zero. A malformed precursor m/z is refused.
+  - Rounds an integer intensity to f32 once; values above 2^53 used to round twice.
+  - Refuses a finite retention time beyond the f32 range instead of writing infinity.
+
 ## [0.4.0] - 2026-11-23
 
 This release reads and writes mzML natively through the zmz library. `mzarc dump` replaces the Python converter, and `mzarc encode` and `decode` archive complete mzML documents: exactly, or with lossy spectrum arrays and every other byte kept. Every command now stays within bounded memory on large inputs. Format 1.0 remains a development format until it is declared use-ready.

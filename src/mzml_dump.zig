@@ -80,9 +80,15 @@ pub fn dump(io: std.Io, allocator: std.mem.Allocator, input_path: []const u8, ou
                 inline else => |values| {
                     const held = if (is_mz) mz.items.len else intensity.items.len;
                     if (values.len > MAX_PEAKS - held) return error.BlockResourceLimit;
+                    // Each value converts straight to its field's type, so it rounds once: an integer
+                    // intensity above 2^53 would round twice through f64.
+                    const is_float = @typeInfo(@TypeOf(values[0])) == .float;
                     for (values) |value| {
-                        const wide: f64 = if (@typeInfo(@TypeOf(value)) == .float) @floatCast(value) else @floatFromInt(value);
-                        if (is_mz) try mz.append(allocator, wide) else try intensity.append(allocator, @floatCast(wide));
+                        if (is_mz) {
+                            try mz.append(allocator, if (is_float) @floatCast(value) else @floatFromInt(value));
+                        } else {
+                            try intensity.append(allocator, if (is_float) @floatCast(value) else @floatFromInt(value));
+                        }
                     }
                 },
             }
@@ -93,9 +99,9 @@ pub fn dump(io: std.Io, allocator: std.mem.Allocator, input_path: []const u8, ou
         try sortByMz(allocator, &order, mz.items, intensity.items);
         try binary_reader.writeRecord(out, .{
             .scan_id = try scanId(record),
-            .rt_seconds = @floatCast(try retentionSeconds(record, header.groups)),
+            .rt_seconds = try narrowSeconds(try retentionSeconds(record, header.groups)),
             .ms_level = std.math.cast(u8, ms_level) orelse return error.MsLevelOutOfRange,
-            .precursor_mz = if (ms_level > 1) precursorMz(record, header.groups) else 0,
+            .precursor_mz = if (ms_level > 1) try precursorMz(record, header.groups) else 0,
             .mz = mz.items,
             .intensity = intensity.items,
         });
@@ -127,17 +133,32 @@ fn scanId(record: mzml.model.Record) !u32 {
 fn retentionSeconds(record: mzml.model.Record, groups: []const mzml.cv.Group) !f64 {
     if (record.scans().len == 0) return 0;
     const time = try record.scans()[0].scanStartTime(groups) orelse return 0;
-    const unit = time.parameter.unit.name orelse return time.value;
-    const minutes = std.mem.eql(u8, unit, "minute") or std.mem.eql(u8, unit, "minutes") or std.mem.eql(u8, unit, "min");
+    // The unit name decides; without one, the unit accession does (UO:0000031 is minute).
+    const unit = time.parameter.unit;
+    const minutes = if (unit.name) |name|
+        std.mem.eql(u8, name, "minute") or std.mem.eql(u8, name, "minutes") or std.mem.eql(u8, name, "min")
+    else if (unit.accession) |accession|
+        std.mem.eql(u8, accession.raw, "UO:0000031")
+    else
+        false;
     return if (minutes) time.value * 60 else time.value;
 }
 
-fn precursorMz(record: mzml.model.Record, groups: []const mzml.cv.Group) f64 {
+// A finite time beyond the f32 range cannot be stored, so it is refused rather than written as infinity.
+fn narrowSeconds(seconds: f64) !f32 {
+    const narrow: f32 = @floatCast(seconds);
+    if (std.math.isInf(narrow) and !std.math.isInf(seconds)) return error.Overflow;
+    return narrow;
+}
+
+// Only the m/z field is read: a malformed charge or intensity beside it does not erase it, and a
+// malformed m/z is refused.
+fn precursorMz(record: mzml.model.Record, groups: []const mzml.cv.Group) !f64 {
     if (record.precursors().len == 0) return 0;
     const ions = record.precursors()[0].selectedIons() catch return 0;
     if (ions.len == 0) return 0;
-    const values = ions[0].selectedIonValues(groups) catch return 0;
-    return if (values.mz) |mz| mz.value else 0;
+    const fields = ions[0].selectedIonFields(groups) catch return 0;
+    return if (try fields.mz) |mz| mz.value else 0;
 }
 
 // Stable sort by m/z, as numpy's mergesort argsort, only when the values are out of order.

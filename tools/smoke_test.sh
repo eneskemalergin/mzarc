@@ -150,6 +150,42 @@ check_mzml_dump() {
         return 1
     fi
     echo "PASS truncated mzML dump keeps destination"
+
+    # edge.bin was written by the Pyteomics reference converter from edge.mzML.
+    run_quiet 'mzML dump edge fixture' "$mzarc" dump "$repo_root/test/fixtures/edge.mzML" -o "$scratch/edge.bin"
+    if ! cmp -s "$repo_root/test/fixtures/edge.bin" "$scratch/edge.bin"; then
+        echo "FAIL mzML dump edge fixture bytes" >&2
+        return 1
+    fi
+    echo "PASS mzML dump edge fixture bytes"
+
+    # A malformed charge beside a valid precursor m/z must not change the dump.
+    sed 's#unitName="m/z"/></selectedIon>#unitName="m/z"/><cvParam cvRef="MS" accession="MS:1000041" name="charge state" value="2+"/></selectedIon>#' \
+        "$mzml_fixture" >"$scratch/bad-charge.mzML"
+    if cmp -s "$mzml_fixture" "$scratch/bad-charge.mzML"; then
+        echo "FAIL bad-charge fixture was not derived" >&2
+        return 1
+    fi
+    run_quiet 'mzML dump with a malformed charge' "$mzarc" dump "$scratch/bad-charge.mzML" -o "$scratch/bad-charge.bin"
+    if ! cmp -s "$mzml_expected" "$scratch/bad-charge.bin"; then
+        echo "FAIL malformed charge changed the dump" >&2
+        return 1
+    fi
+    echo "PASS malformed charge keeps the precursor m/z"
+
+    # A finite retention time beyond the f32 range is refused, not written as infinity.
+    sed 's#value="95.25"#value="1e39"#' "$mzml_fixture" >"$scratch/huge-rt.mzML"
+    if cmp -s "$mzml_fixture" "$scratch/huge-rt.mzML"; then
+        echo "FAIL huge-rt fixture was not derived" >&2
+        return 1
+    fi
+    printf 'keep' >"$scratch/existing.bin"
+    expect_rejection 'mzML dump rejects a retention time beyond f32' '' 'Overflow' \
+        "$mzarc" dump "$scratch/huge-rt.mzML" -o "$scratch/existing.bin"
+    if [[ $(<"$scratch/existing.bin") != keep ]]; then
+        echo "FAIL rejected mzML dump replaced its destination" >&2
+        return 1
+    fi
 }
 
 # One spectrum of zero-valued peaks; $2 is the m/z width in bytes (8 for f64, 4 for f32).
