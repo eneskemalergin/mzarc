@@ -28,6 +28,7 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
   - Refuses a finite retention time beyond the f32 range instead of writing infinity.
 - **Lossy mzML archives:**
   - Keep an array exact when a comment, processing instruction, or CDATA section splits its Base64 text; such bytes used to be dropped from the restored document.
+  - Keep an array exact when its start tag is longer than 64 KiB, instead of refusing the document (`TagTooLong`).
   - Rewrite only the real `encodedLength` attribute; text such as `encodedLength="7"` inside another attribute's value used to be rewritten instead.
 - **Validation:**
   - `mzarc validate-adversarial` fails on a directory with no `.bin` file instead of passing with nothing checked.

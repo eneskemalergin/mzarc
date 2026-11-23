@@ -407,6 +407,35 @@ test "[regression] - [source-document lossy]: keeps an array raw when a comment 
     try std.testing.expectEqualStrings(source, output);
 }
 
+test "[regression] - [source-document lossy]: keeps an array raw when its start tag is longer than the tag buffer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    var values: [2]f32 = .{ 10.0, 20.0 };
+    var text: [16]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&text, std.mem.sliceAsBytes(&values));
+    // A 70,000-byte attribute makes the start tag longer than the 64 KiB tag buffer.
+    const filler = try allocator.alloc(u8, 70_000);
+    defer allocator.free(filler);
+    @memset(filler, 'a');
+    const tag = try std.fmt.allocPrint(allocator, "<binaryDataArray note=\"{s}\" encodedLength=\"{d}\">", .{ filler, encoded.len });
+    defer allocator.free(tag);
+    const doc = try allocator.alloc(u8, tag.len + 1024);
+    defer allocator.free(doc);
+    const source = try oneIntensityDocument(doc, tag, encoded);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in", .data = source });
+
+    const summary = try source_document.encodeLossy(std.testing.io, allocator, try pathIn(&tmp, &a, "in"), try pathIn(&tmp, &b, "arc"));
+    try std.testing.expectEqual(@as(u64, 0), summary.arrays_coded);
+    try std.testing.expectEqual(@as(u64, 1), summary.arrays_kept);
+    _ = try source_document.decode(std.testing.io, allocator, try pathIn(&tmp, &b, "arc"), try pathIn(&tmp, &a, "out"));
+    const output = try tmp.dir.readFileAlloc(std.testing.io, "out", allocator, .unlimited);
+    defer allocator.free(output);
+    try std.testing.expectEqualStrings(source, output);
+}
+
 test "[regression] - [source-document lossy]: rewrites only the real encodedLength attribute" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

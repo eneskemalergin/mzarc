@@ -580,11 +580,15 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                     // The digits are read where the parser found the attribute's name, so text inside
                     // another attribute's value is never taken for them. A value that is not plain
                     // digits cannot be rebuilt, so the array stays raw.
-                    const raw = try encoder.readSource(&tag_buffer, span);
+                    // A start tag longer than the tag buffer is not read; its array stays raw too.
+                    const raw: ?[]u8 = encoder.readSource(&tag_buffer, span) catch |err| switch (err) {
+                        error.TagTooLong => null,
+                        else => return err,
+                    };
                     const relative = std.math.sub(u64, attribute.offset, span.start) catch null;
                     const at = if (relative) |r| std.math.cast(usize, r) else null;
-                    if (at) |offset| {
-                        if (attributeDigitsAt(raw, offset, "encodedLength")) |d| {
+                    if (raw != null and at != null) {
+                        if (attributeDigitsAt(raw.?, at.?, "encodedLength")) |d| {
                             encoded_length = .{ .start = span.start + d.start, .end = span.start + d.end };
                         } else fixed = true;
                     } else fixed = true;
