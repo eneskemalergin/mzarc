@@ -6,6 +6,10 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-23
+
+This maintenance release fixes values that `mzarc dump` and lossy mzML archives could get wrong, makes every command refuse arguments it would otherwise ignore, and moves to zmz 0.1.1 with zipir 0.3.1, which decodes zlib arrays faster with byte-identical output. The format and Dump V1 are unchanged.
+
 ### Changed
 
 - **Dependencies:**
@@ -371,6 +375,7 @@ The initial prototype bootstraps mzarc as a Zig codec experiment with Python mzM
 - **Project:**
   - Adds the Zig build, initial codec skeleton, and mzML-to-dump converter.
 
+[0.4.1]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.0
 [0.2.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.2.0
 [0.1.5]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.1.5
