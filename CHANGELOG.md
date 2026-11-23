@@ -371,6 +371,7 @@ The initial prototype bootstraps mzarc as a Zig codec experiment with Python mzM
 - **Project:**
   - Adds the Zig build, initial codec skeleton, and mzML-to-dump converter.
 
+[0.4.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.0
 [0.2.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.2.0
 [0.1.5]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.1.5
 [0.1.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.1.0
