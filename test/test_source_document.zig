@@ -343,10 +343,12 @@ test "[edge] - [source-document lossy]: accepts index entries that point into th
 
 test "[unit] - [source-document lossy]: finds attribute and text digits exactly" {
     const tag = "<binaryDataArray arrayLength=\"4\" encodedLength = '123'>";
-    const d = source_document.attributeDigits(tag, "encodedLength").?;
+    const at = std.mem.indexOf(u8, tag, "encodedLength").?;
+    const d = source_document.attributeDigitsAt(tag, at, "encodedLength").?;
     try std.testing.expectEqualStrings("123", tag[d.start..d.end]);
-    try std.testing.expect(source_document.attributeDigits("<a xencodedLength=\"1\">", "encodedLength") == null);
-    try std.testing.expect(source_document.attributeDigits("<a encodedLength=\"\">", "encodedLength") == null);
+    try std.testing.expect(source_document.attributeDigitsAt(tag, std.mem.indexOf(u8, tag, "arrayLength").?, "encodedLength") == null);
+    try std.testing.expect(source_document.attributeDigitsAt("<a encodedLength=\"\">", 3, "encodedLength") == null);
+    try std.testing.expect(source_document.attributeDigitsAt("<a encodedLength=\"1", 3, "encodedLength") == null);
     const t = source_document.textDigits(" 42\n", 100, 104).?;
     try std.testing.expectEqual(@as(u64, 42), t.value);
     try std.testing.expectEqual(@as(u64, 101), t.start);
@@ -374,6 +376,62 @@ test "[regression] - [source-document lossy]: keeps an array raw when its encode
     const output = try tmp.dir.readFileAlloc(std.testing.io, "out", std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(output);
     try std.testing.expectEqualStrings(source, output);
+}
+
+/// One spectrum with one f32 intensity array, written around `array_tag` and `binary_text`.
+fn oneIntensityDocument(buffer: []u8, array_tag: []const u8, binary_text: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "<?xml version=\"1.0\"?>\n<mzML xmlns=\"http://psi.hupo.org/ms/mzml\" version=\"1.1.0\"><run id=\"r\"><spectrumList count=\"1\"><spectrum index=\"0\" id=\"scan=1\" defaultArrayLength=\"2\"><binaryDataArrayList count=\"1\">{s}<cvParam cvRef=\"MS\" accession=\"MS:1000521\" name=\"32-bit float\"/><cvParam cvRef=\"MS\" accession=\"MS:1000576\" name=\"no compression\"/><cvParam cvRef=\"MS\" accession=\"MS:1000515\" name=\"intensity array\"/><binary>{s}</binary></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>\n", .{ array_tag, binary_text });
+}
+
+test "[regression] - [source-document lossy]: keeps an array raw when a comment splits its text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    var values: [2]f32 = .{ 10.0, 20.0 };
+    var text: [16]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&text, std.mem.sliceAsBytes(&values));
+    var split: [64]u8 = undefined;
+    const binary_text = try std.fmt.bufPrint(&split, "{s}<!-- kept -->{s}", .{ encoded[0..4], encoded[4..] });
+    var tag: [64]u8 = undefined;
+    var doc: [1024]u8 = undefined;
+    const source = try oneIntensityDocument(&doc, try std.fmt.bufPrint(&tag, "<binaryDataArray encodedLength=\"{d}\">", .{encoded.len}), binary_text);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in", .data = source });
+
+    const summary = try source_document.encodeLossy(std.testing.io, std.testing.allocator, try pathIn(&tmp, &a, "in"), try pathIn(&tmp, &b, "arc"));
+    try std.testing.expectEqual(@as(u64, 0), summary.arrays_coded);
+    try std.testing.expectEqual(@as(u64, 1), summary.arrays_kept);
+    _ = try source_document.decode(std.testing.io, std.testing.allocator, try pathIn(&tmp, &b, "arc"), try pathIn(&tmp, &a, "out"));
+    const output = try tmp.dir.readFileAlloc(std.testing.io, "out", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(output);
+    try std.testing.expectEqualStrings(source, output);
+}
+
+test "[regression] - [source-document lossy]: rewrites only the real encodedLength attribute" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    var values: [2]f32 = .{ 10.0, 20.0 };
+    var text: [16]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&text, std.mem.sliceAsBytes(&values));
+    var tag: [96]u8 = undefined;
+    var doc: [1024]u8 = undefined;
+    const source = try oneIntensityDocument(&doc, try std.fmt.bufPrint(&tag, "<binaryDataArray note='a encodedLength=\"7\"' encodedLength=\"{d}\">", .{encoded.len}), encoded);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in", .data = source });
+
+    const summary = try source_document.encodeLossy(std.testing.io, std.testing.allocator, try pathIn(&tmp, &a, "in"), try pathIn(&tmp, &b, "arc"));
+    try std.testing.expectEqual(@as(u64, 1), summary.arrays_coded);
+    _ = try source_document.decode(std.testing.io, std.testing.allocator, try pathIn(&tmp, &b, "arc"), try pathIn(&tmp, &a, "out"));
+    const output = try tmp.dir.readFileAlloc(std.testing.io, "out", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(output);
+
+    const attribute = "note='a encodedLength=\"7\"' encodedLength=\"";
+    const digits_start = (std.mem.indexOf(u8, output, attribute) orelse return error.TestUnexpectedResult) + attribute.len;
+    const digits_end = std.mem.indexOfScalarPos(u8, output, digits_start, '"').?;
+    const text_start = std.mem.indexOf(u8, output, "<binary>").? + "<binary>".len;
+    const text_end = std.mem.indexOf(u8, output, "</binary>").?;
+    try std.testing.expectEqual(text_end - text_start, try std.fmt.parseInt(usize, output[digits_start..digits_end], 10));
 }
 
 test "[failure] - [source-document lossy]: rejects UTF-16 sources, which exact mode still stores" {

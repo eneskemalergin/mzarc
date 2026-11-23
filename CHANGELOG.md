@@ -21,6 +21,9 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
   - Keeps the precursor m/z when another field of the selected ion, such as `charge state`, is malformed; it used to be written as zero. A malformed precursor m/z is refused.
   - Rounds an integer intensity to f32 once; values above 2^53 used to round twice.
   - Refuses a finite retention time beyond the f32 range instead of writing infinity.
+- **Lossy mzML archives:**
+  - Keep an array exact when a comment, processing instruction, or CDATA section splits its Base64 text; such bytes used to be dropped from the restored document.
+  - Rewrite only the real `encodedLength` attribute; text such as `encodedLength="7"` inside another attribute's value used to be rewritten instead.
 
 ## [0.4.0] - 2026-11-23
 

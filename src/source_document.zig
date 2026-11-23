@@ -308,27 +308,23 @@ const LossyEncoder = struct {
     }
 };
 
-/// Finds the digits of `name="..."` in a raw start tag; the span is relative to the tag.
-pub fn attributeDigits(tag: []const u8, name: []const u8) ?struct { start: usize, end: usize } {
-    var from: usize = 0;
-    while (std.mem.indexOfPos(u8, tag, from, name)) |at| {
-        from = at + name.len;
-        // The name stands alone: whitespace before it, optional whitespace and `=` after it.
-        if (at == 0 or !std.ascii.isWhitespace(tag[at - 1])) continue;
-        var i = at + name.len;
-        while (i < tag.len and std.ascii.isWhitespace(tag[i])) i += 1;
-        if (i >= tag.len or tag[i] != '=') continue;
-        i += 1;
-        while (i < tag.len and std.ascii.isWhitespace(tag[i])) i += 1;
-        if (i >= tag.len or (tag[i] != '"' and tag[i] != '\'')) return null;
-        const quote = tag[i];
-        const start = i + 1;
-        var end = start;
-        while (end < tag.len and std.ascii.isDigit(tag[end])) end += 1;
-        if (end == start or end >= tag.len or tag[end] != quote) return null;
-        return .{ .start = start, .end = end };
-    }
-    return null;
+/// Finds the digits of the attribute `name` whose name starts at `at` in a raw start tag, as
+/// `name = "digits"` with either quote; the span is relative to the tag. Null when the bytes there
+/// are not that attribute with plain digits.
+pub fn attributeDigitsAt(tag: []const u8, at: usize, name: []const u8) ?struct { start: usize, end: usize } {
+    if (at > tag.len or !std.mem.startsWith(u8, tag[at..], name)) return null;
+    var i = at + name.len;
+    while (i < tag.len and std.ascii.isWhitespace(tag[i])) i += 1;
+    if (i >= tag.len or tag[i] != '=') return null;
+    i += 1;
+    while (i < tag.len and std.ascii.isWhitespace(tag[i])) i += 1;
+    if (i >= tag.len or (tag[i] != '"' and tag[i] != '\'')) return null;
+    const quote = tag[i];
+    const start = i + 1;
+    var end = start;
+    while (end < tag.len and std.ascii.isDigit(tag[end])) end += 1;
+    if (end == start or end >= tag.len or tag[end] != quote) return null;
+    return .{ .start = start, .end = end };
 }
 
 /// The decimal value inside a text event and the span of its digits, ignoring XML whitespace.
@@ -348,12 +344,18 @@ pub fn textDigits(text: []const u8, start: u64, end: u64) ?struct { value: u64, 
 const TextSource = struct {
     events: *mzml.Events,
     span: ?Span = null,
+    /// False when anything else (a comment, a processing instruction, CDATA markers) sits between
+    /// the text runs; such bytes lie inside `span`, so the array must stay raw to keep them.
+    contiguous: bool = true,
 
     pub fn next(self: *TextSource) !?[]const u8 {
         const event = (try self.events.next()) orelse return error.UnexpectedEnd;
         switch (event.data) {
             .text => |text| {
-                if (self.span) |*s| s.end = event.span.end else self.span = .{ .start = event.span.start, .end = event.span.end };
+                if (self.span) |*s| {
+                    if (event.span.start != s.end) self.contiguous = false;
+                    s.end = event.span.end;
+                } else self.span = .{ .start = event.span.start, .end = event.span.end };
                 return text.bytes;
             },
             .end_element => return null,
@@ -574,11 +576,17 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                 if (start.attribute(null, "arrayLength")) |a| length = std.fmt.parseInt(usize, a.value, 10) catch null;
                 var encoded_length: ?Span = null;
                 var fixed = false;
-                if (start.attribute(null, "encodedLength") != null) {
-                    // A value that is not plain digits cannot be rebuilt, so the array stays raw.
+                if (start.attribute(null, "encodedLength")) |attribute| {
+                    // The digits are read where the parser found the attribute's name, so text inside
+                    // another attribute's value is never taken for them. A value that is not plain
+                    // digits cannot be rebuilt, so the array stays raw.
                     const raw = try encoder.readSource(&tag_buffer, span);
-                    if (attributeDigits(raw, "encodedLength")) |d| {
-                        encoded_length = .{ .start = span.start + d.start, .end = span.start + d.end };
+                    const relative = std.math.sub(u64, attribute.offset, span.start) catch null;
+                    const at = if (relative) |r| std.math.cast(usize, r) else null;
+                    if (at) |offset| {
+                        if (attributeDigitsAt(raw, offset, "encodedLength")) |d| {
+                            encoded_length = .{ .start = span.start + d.start, .end = span.start + d.end };
+                        } else fixed = true;
                     } else fixed = true;
                 }
                 array = .{ .terms = .{}, .length = length, .encoded_length = encoded_length, .fixed = fixed };
@@ -604,6 +612,10 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                     encoder.summary.arrays_kept += 1;
                     continue;
                 };
+                if (!text.contiguous) {
+                    encoder.summary.arrays_kept += 1;
+                    continue;
+                }
                 const coded = (try codeArray(allocator, kind, values)) orelse {
                     encoder.summary.arrays_kept += 1;
                     continue;
