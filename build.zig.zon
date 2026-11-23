@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .zmz = .{
-            .url = "https://github.com/eneskemalergin/zmz/releases/download/v0.1.0/zmz-0.1.0-source.tar.gz",
-            .hash = "zmz-0.1.0-3Lt177plJACM60Yx_zZCmIxHqE7E-Yvqfcnyxlait5fG",
+            .url = "https://github.com/eneskemalergin/zmz/releases/download/v0.1.1/zmz-0.1.1-source.tar.gz",
+            .hash = "zmz-0.1.1-3Lt177mKJABRfHc5w0IF-Qx1nyqqcZ7Cgs3SusOJ9u3x",
         },
         .crc32 = .{ .path = "vendor/crc32" },
     },

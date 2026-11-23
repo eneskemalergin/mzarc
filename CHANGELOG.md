@@ -6,6 +6,14 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies:**
+  - Builds on zmz 0.1.1 with zipir 0.3.1 (were 0.1.0 and 0.2.1). Every output is byte-identical; zlib decoding is faster: on the 79 MB reference mzML, `dump` takes 11% less time, exact archive decode 6%, and lossy archive encode 5%.
+  - `dump` and lossy mzML encode refuse a zlib array whose block declares more than 30 distance codes (`InvalidData`), as zlib does; mzarc 0.4.0 accepted it when the extra codes were unused. Exact mzML archives store such a document unchanged.
+- **Licensing:**
+  - `NOTICE` adds the libdeflate notice that zipir 0.3.1 carries for its decoding tables and loops.
+
 ## [0.4.0] - 2026-11-23
 
 This release reads and writes mzML natively through the zmz library. `mzarc dump` replaces the Python converter, and `mzarc encode` and `decode` archive complete mzML documents: exactly, or with lossy spectrum arrays and every other byte kept. Every command now stays within bounded memory on large inputs. Format 1.0 remains a development format until it is declared use-ready.
