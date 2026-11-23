@@ -390,6 +390,21 @@ check_rejections() {
         "$mzarc" dump-inspect "$scratch/short.bin"
     expect_rejection 'inspect truncated archive' '' 'UnexpectedEndOfStream' \
         "$mzarc" inspect "$scratch/short.mzarc"
+    # Every argument must be one the command reads, given once, so none changes the output silently.
+    expect_rejection 'encode rejects an unknown option' '' 'unexpected argument --lossyy' \
+        "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" --lossyy
+    expect_rejection 'encode rejects --intensity-quant without --lossy' '' 'applies only with --lossy' \
+        "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" --intensity-quant 4096
+    expect_rejection 'encode rejects a repeated output' '' '-o is given more than once' \
+        "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" -o "$scratch/other.mzarc"
+    expect_rejection 'inspect rejects --json with --blocks' '' 'no JSON form' \
+        "$mzarc" inspect "$scratch/fixture.mzarc" --json --blocks
+    expect_rejection 'validate-adversarial rejects a directory without dumps' 'FAIL no .bin files*' 'ValidationFailed' \
+        "$mzarc" validate-adversarial "$repo_root/src"
+    if [[ -e $scratch/rejected.mzarc || -e $scratch/other.mzarc ]]; then
+        echo "FAIL a rejected command wrote an output" >&2
+        return 1
+    fi
 }
 
 run_quiet 'help' "$mzarc" --help

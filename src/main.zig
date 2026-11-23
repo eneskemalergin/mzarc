@@ -88,16 +88,83 @@ fn commandDumpInspect(io: std.Io, allocator: std.mem.Allocator, path: []const u8
     try out.flush();
 }
 
-fn parseOutputPath(args: []const [:0]const u8) ![]const u8 {
-    if (args.len < 2) return error.InvalidArguments;
+/// An option a command can read after its input path.
+const Option = enum { output, lossy, intensity_quant, mz_rans_min_gain, intensity_rans_min_gain, verbose_blocks, verbose_timing, json, blocks };
 
-    for (0..args.len - 1) |idx| {
-        if (std.mem.eql(u8, args[idx], "-o") or std.mem.eql(u8, args[idx], "--output")) {
-            return args[idx + 1];
+fn optionNamed(arg: []const u8) ?Option {
+    const names = [_]struct { []const u8, Option }{
+        .{ "-o", .output },                           .{ "--output", .output },
+        .{ "--lossy", .lossy },                       .{ "--intensity-quant", .intensity_quant },
+        .{ "--mz-rans-min-gain", .mz_rans_min_gain }, .{ "--intensity-rans-min-gain", .intensity_rans_min_gain },
+        .{ "--verbose-blocks", .verbose_blocks },     .{ "--verbose-timing", .verbose_timing },
+        .{ "--json", .json },                         .{ "--blocks", .blocks },
+    };
+    for (names) |entry| if (std.mem.eql(u8, arg, entry[0])) return entry[1];
+    return null;
+}
+
+const Options = struct {
+    output: ?[]const u8 = null,
+    lossy: bool = false,
+    intensity_quant: ?u16 = null,
+    mz_rans_min_gain: ?u8 = null,
+    intensity_rans_min_gain: ?u8 = null,
+    verbose_blocks: bool = false,
+    verbose_timing: bool = false,
+    json: bool = false,
+    blocks: bool = false,
+};
+
+fn refuse(comptime fmt: []const u8, args: anytype) error{InvalidArguments} {
+    std.debug.print("error: " ++ fmt ++ "\n", args);
+    return error.InvalidArguments;
+}
+
+/// Reads the arguments after a command's input path. Each must be an option in `accepted`, given
+/// at most once, so a misspelled, repeated, or misplaced option never changes the output silently.
+/// `context` names the input kind in the refusal of an option that does not apply to it.
+fn parseOptions(rest: []const [:0]const u8, accepted: []const Option, context: []const u8) !Options {
+    var options: Options = .{};
+    var seen = std.EnumSet(Option).initEmpty();
+    var index: usize = 0;
+    while (index < rest.len) : (index += 1) {
+        const arg = rest[index];
+        const option = optionNamed(arg) orelse return refuse("unexpected argument {s}", .{arg});
+        if (std.mem.indexOfScalar(Option, accepted, option) == null) return refuse("{s} does not apply to {s}", .{ arg, context });
+        if (seen.contains(option)) return refuse("{s} is given more than once", .{arg});
+        seen.insert(option);
+        switch (option) {
+            .output, .intensity_quant, .mz_rans_min_gain, .intensity_rans_min_gain => {
+                index += 1;
+                if (index == rest.len) return refuse("{s} needs a value", .{arg});
+                const value = rest[index];
+                switch (option) {
+                    .output => options.output = value,
+                    .intensity_quant => options.intensity_quant = try std.fmt.parseInt(u16, value, 10),
+                    .mz_rans_min_gain => options.mz_rans_min_gain = try std.fmt.parseInt(u8, value, 10),
+                    .intensity_rans_min_gain => options.intensity_rans_min_gain = try std.fmt.parseInt(u8, value, 10),
+                    else => unreachable,
+                }
+            },
+            .lossy => options.lossy = true,
+            .verbose_blocks => options.verbose_blocks = true,
+            .verbose_timing => options.verbose_timing = true,
+            .json => options.json = true,
+            .blocks => options.blocks = true,
         }
     }
+    return options;
+}
 
-    return error.InvalidArguments;
+/// The input path of a command, which comes before its options.
+fn inputPath(args: []const [:0]const u8) ![]const u8 {
+    if (args.len < 3) return error.InvalidArguments;
+    if (optionNamed(args[2]) != null) return refuse("the input path comes before {s}", .{args[2]});
+    return args[2];
+}
+
+fn requireOutput(options: Options) ![]const u8 {
+    return options.output orelse refuse("an output path is required (-o <path>)", .{});
 }
 
 /// Refuses an output that names the input file, because the finished output would replace it.
@@ -117,57 +184,36 @@ fn requireDistinctOutput(io: std.Io, input_path: []const u8, output_path: []cons
     }
 }
 
-fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, flag)) return true;
-    }
-    return false;
-}
-
-fn parseOptionalInt(comptime T: type, args: []const [:0]const u8, flag: []const u8) !?T {
-    for (args, 0..) |arg, idx| {
-        if (!std.mem.eql(u8, arg, flag)) continue;
-        if (idx + 1 >= args.len) return error.InvalidArguments;
-        return try std.fmt.parseInt(T, args[idx + 1], 10);
-    }
-    return null;
-}
-
 fn commandEncode(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
-    if (args.len < 4) return error.InvalidArguments;
-
-    const input_path = args[2];
-    const output_path = try parseOutputPath(args[3..]);
+    const input_path = try inputPath(args);
+    if (std.ascii.endsWithIgnoreCase(input_path, ".mzml")) {
+        const options = try parseOptions(args[3..], &.{ .output, .lossy }, "mzML input");
+        const output_path = try requireOutput(options);
+        try requireDistinctOutput(io, input_path, output_path);
+        return encodeSourceDocument(io, allocator, input_path, output_path, options.lossy);
+    }
+    const options = try parseOptions(args[3..], &.{ .output, .lossy, .intensity_quant, .mz_rans_min_gain, .intensity_rans_min_gain, .verbose_blocks, .verbose_timing }, "this command");
+    const output_path = try requireOutput(options);
+    if (options.intensity_quant != null and !options.lossy) return refuse("--intensity-quant applies only with --lossy", .{});
     try requireDistinctOutput(io, input_path, output_path);
-    if (std.ascii.endsWithIgnoreCase(input_path, ".mzml")) return encodeSourceDocument(io, allocator, input_path, output_path, args[3..]);
-    const intensity_quant = try parseOptionalInt(u16, args[3..], "--intensity-quant");
-    const mz_rans_min_gain = try parseOptionalInt(u8, args[3..], "--mz-rans-min-gain");
-    const intensity_rans_min_gain = try parseOptionalInt(u8, args[3..], "--intensity-rans-min-gain");
 
     try codec.encodeDumpFile(io, allocator, input_path, output_path, .{
         .block_options = .{
-            .mode = if (hasFlag(args[3..], "--lossy")) .lossy else .lossless,
-            .intensity_quant = intensity_quant orelse DEFAULT_ENCODE_OPTIONS.intensity_quant,
-            .mz_rans_min_gain_percent = mz_rans_min_gain orelse DEFAULT_ENCODE_OPTIONS.mz_rans_min_gain_percent,
-            .intensity_rans_min_gain_percent = intensity_rans_min_gain orelse DEFAULT_ENCODE_OPTIONS.intensity_rans_min_gain_percent,
-            .verbose_blocks = hasFlag(args[3..], "--verbose-blocks"),
+            .mode = if (options.lossy) .lossy else .lossless,
+            .intensity_quant = options.intensity_quant orelse DEFAULT_ENCODE_OPTIONS.intensity_quant,
+            .mz_rans_min_gain_percent = options.mz_rans_min_gain orelse DEFAULT_ENCODE_OPTIONS.mz_rans_min_gain_percent,
+            .intensity_rans_min_gain_percent = options.intensity_rans_min_gain orelse DEFAULT_ENCODE_OPTIONS.intensity_rans_min_gain_percent,
+            .verbose_blocks = options.verbose_blocks,
         },
-        .verbose_timing = hasFlag(args[3..], "--verbose-timing"),
+        .verbose_timing = options.verbose_timing,
     });
 
     printStdout(io, "encoded: {s} -> {s}\n", .{ input_path, output_path });
 }
 
 /// Encodes a complete mzML document; the Dump V1 tuning options do not apply to it.
-fn encodeSourceDocument(io: std.Io, allocator: std.mem.Allocator, input_path: []const u8, output_path: []const u8, options: []const [:0]const u8) !void {
-    for (options, 0..) |arg, idx| {
-        if (std.mem.eql(u8, arg, "--lossy")) continue;
-        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) continue;
-        if (idx > 0 and (std.mem.eql(u8, options[idx - 1], "-o") or std.mem.eql(u8, options[idx - 1], "--output"))) continue;
-        std.debug.print("error: {s} does not apply to mzML input\n", .{arg});
-        return error.InvalidArguments;
-    }
-    const summary = if (hasFlag(options, "--lossy"))
+fn encodeSourceDocument(io: std.Io, allocator: std.mem.Allocator, input_path: []const u8, output_path: []const u8, lossy: bool) !void {
+    const summary = if (lossy)
         try source_document.encodeLossy(io, allocator, input_path, output_path)
     else
         try source_document.encodeExact(io, allocator, input_path, output_path);
@@ -191,19 +237,19 @@ fn isSourceDocumentFile(io: std.Io, path: []const u8) bool {
 }
 
 fn commandDecode(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
-    if (args.len < 4) return error.InvalidArguments;
-
-    const input_path = args[2];
-    const output_path = try parseOutputPath(args[3..]);
+    const input_path = try inputPath(args);
+    const options = try parseOptions(args[3..], &.{ .output, .verbose_timing }, "this command");
+    const output_path = try requireOutput(options);
     try requireDistinctOutput(io, input_path, output_path);
     if (isSourceDocumentFile(io, input_path)) {
+        if (options.verbose_timing) return refuse("--verbose-timing does not apply to mzML document archives", .{});
         const summary = try source_document.decode(io, allocator, input_path, output_path);
         printStdout(io, "decoded: {s} -> {s}\nmode: {s}\noutput bytes: {d}\n", .{ input_path, output_path, @tagName(summary.mode), summary.output_bytes });
         return;
     }
 
     try codec.decodeToDumpFile(io, allocator, input_path, output_path, .{
-        .verbose_timing = hasFlag(args[3..], "--verbose-timing"),
+        .verbose_timing = options.verbose_timing,
     });
     printStdout(io, "decoded: {s} -> {s}\n", .{ input_path, output_path });
 }
@@ -245,26 +291,14 @@ fn printBlockTable(out: *std.Io.Writer, rows: []const codec.BlockRow) !void {
 }
 
 fn commandInspect(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
-    if (args.len < 3) return error.InvalidArguments;
-
-    var path: ?[]const u8 = null;
-    var json_output = false;
-    var show_blocks = false;
-    for (args[2..]) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_output = true;
-        } else if (std.mem.eql(u8, arg, "--blocks")) {
-            show_blocks = true;
-        } else if (path == null) {
-            path = arg;
-        } else {
-            return error.InvalidArguments;
-        }
-    }
-    if (path == null) return error.InvalidArguments;
-    const input_path = path.?;
+    const input_path = try inputPath(args);
+    const options = try parseOptions(args[3..], &.{ .json, .blocks }, "this command");
+    const json_output = options.json;
+    const show_blocks = options.blocks;
+    if (json_output and show_blocks) return refuse("--blocks has no JSON form; use one of --json and --blocks", .{});
 
     if (isSourceDocumentFile(io, input_path)) {
+        if (show_blocks) return refuse("--blocks does not apply to mzML document archives", .{});
         const info = try source_document.inspect(io, allocator, input_path);
         if (json_output) {
             printStdout(io, "{{\"file\":{f},\"kind\":\"source-document\",\"mode\":\"{s}\",\"stream_bytes\":{d},\"archive_bytes\":{d},\"document_bytes\":{d}}}\n", .{
@@ -280,7 +314,7 @@ fn commandInspect(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]co
 
     var rows: std.ArrayList(codec.BlockRow) = .empty;
     defer rows.deinit(allocator);
-    const inspection = try codec.inspectFile(io, allocator, input_path, if (show_blocks and !json_output) &rows else null);
+    const inspection = try codec.inspectFile(io, allocator, input_path, if (show_blocks) &rows else null);
 
     if (json_output) {
         printInspectionJson(io, input_path, inspection);
@@ -596,11 +630,13 @@ fn commandValidateAdversarial(io: std.Io, allocator: std.mem.Allocator, args: []
     defer dir.close(io);
 
     var any_fail = false;
+    var checked: usize = 0;
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".bin")) continue;
 
+        checked += 1;
         const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.name });
         defer allocator.free(full_path);
 
@@ -636,6 +672,11 @@ fn commandValidateAdversarial(io: std.Io, allocator: std.mem.Allocator, args: []
         }
     }
 
+    // An empty run proves nothing, so it fails rather than passing with no cases.
+    if (checked == 0) {
+        printStdout(io, "FAIL no .bin files in {s}\n", .{dir_path});
+        return error.ValidationFailed;
+    }
     if (any_fail) return error.ValidationFailed;
 }
 
@@ -660,12 +701,10 @@ pub fn main(init: std.process.Init) !void {
     };
     switch (command) {
         .dump => {
-            if (args.len != 5) {
-                printUsage();
-                return error.InvalidArguments;
-            }
-            const output_path = try parseOutputPath(args);
-            try requireDistinctOutput(io, args[2], output_path);
+            const input_path = try inputPath(args);
+            const options = try parseOptions(args[3..], &.{.output}, "this command");
+            const output_path = try requireOutput(options);
+            try requireDistinctOutput(io, input_path, output_path);
             const summary = try mzml_dump.dump(io, init.gpa, args[2], output_path);
             printStdout(io, "input: {s}\noutput: {s}\nspectra: {d}\ntotal peaks: {d}\nms1 count: {d}\nms2 count: {d}\noutput bytes: {d}\n", .{
                 args[2], output_path, summary.spectra, summary.peaks, summary.ms1, summary.ms2, summary.bytes,
