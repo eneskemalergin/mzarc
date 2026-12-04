@@ -407,6 +407,30 @@ test "[regression] - [source-document lossy]: keeps an array raw when a comment 
     try std.testing.expectEqualStrings(source, output);
 }
 
+test "[regression] - [source-document lossy]: keeps an array raw when a CDATA section holds its text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    var values: [2]f32 = .{ 10.0, 20.0 };
+    var text: [16]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&text, std.mem.sliceAsBytes(&values));
+    var wrapped: [64]u8 = undefined;
+    const binary_text = try std.fmt.bufPrint(&wrapped, "<![CDATA[{s}]]>", .{encoded});
+    var tag: [64]u8 = undefined;
+    var doc: [1024]u8 = undefined;
+    const source = try oneIntensityDocument(&doc, try std.fmt.bufPrint(&tag, "<binaryDataArray encodedLength=\"{d}\">", .{encoded.len}), binary_text);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in", .data = source });
+
+    const summary = try source_document.encodeLossy(std.testing.io, std.testing.allocator, try pathIn(&tmp, &a, "in"), try pathIn(&tmp, &b, "arc"));
+    try std.testing.expectEqual(@as(u64, 0), summary.arrays_coded);
+    try std.testing.expectEqual(@as(u64, 1), summary.arrays_kept);
+    _ = try source_document.decode(std.testing.io, std.testing.allocator, try pathIn(&tmp, &b, "arc"), try pathIn(&tmp, &a, "out"));
+    const output = try tmp.dir.readFileAlloc(std.testing.io, "out", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(output);
+    try std.testing.expectEqualStrings(source, output);
+}
+
 test "[regression] - [source-document lossy]: keeps an array raw when its start tag is longer than the tag buffer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

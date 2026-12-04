@@ -344,16 +344,20 @@ pub fn textDigits(text: []const u8, start: u64, end: u64) ?struct { value: u64, 
 const TextSource = struct {
     events: *mzml.Events,
     span: ?Span = null,
-    /// False when anything else (a comment, a processing instruction, CDATA markers) sits between
-    /// the text runs; such bytes lie inside `span`, so the array must stay raw to keep them.
-    contiguous: bool = true,
+    /// True while `span` holds exactly the array text. False when anything else (a comment, a
+    /// processing instruction) sits between the text runs, or when a run's source bytes differ
+    /// from its text (a CDATA section, whose span ends after `]]>`; a character reference; a
+    /// CR LF line break). Splicing such a span would drop or rewrite those bytes, so the array
+    /// must stay raw.
+    verbatim: bool = true,
 
     pub fn next(self: *TextSource) !?[]const u8 {
         const event = (try self.events.next()) orelse return error.UnexpectedEnd;
         switch (event.data) {
             .text => |text| {
+                if (event.span.end - event.span.start != text.bytes.len) self.verbatim = false;
                 if (self.span) |*s| {
-                    if (event.span.start != s.end) self.contiguous = false;
+                    if (event.span.start != s.end) self.verbatim = false;
                     s.end = event.span.end;
                 } else self.span = .{ .start = event.span.start, .end = event.span.end };
                 return text.bytes;
@@ -616,7 +620,7 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                     encoder.summary.arrays_kept += 1;
                     continue;
                 };
-                if (!text.contiguous) {
+                if (!text.verbatim) {
                     encoder.summary.arrays_kept += 1;
                     continue;
                 }

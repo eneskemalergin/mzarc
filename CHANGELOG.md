@@ -18,6 +18,11 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
   - The harness moves to `bench/` and measures every method from the mzML file, in three groups: whole-document archives, spectra-only archives, and lossy archives. A spectra-only mzarc time includes the `mzarc dump` conversion, and the general-purpose compressors no longer run on the Dump V1 file.
   - `bench/README.md` compares six inputs, each with its own report. The figures come in light and dark versions that follow the reader's theme; matplotlib in a pinned `bench/venv` draws them instead of gnuplot.
 
+### Fixed
+
+- **Lossy mzML archives:**
+  - Keep an array exact when a CDATA section holds its whole Base64 text; the restored document used to lose the section's closing `]]>`.
+
 ## [0.4.1] - 2026-11-23
 
 This maintenance release fixes values that `mzarc dump` and lossy mzML archives could get wrong, makes every command refuse arguments it would otherwise ignore, and moves to zmz 0.1.1 with zipir 0.3.1, which decodes zlib arrays faster with byte-identical output. The format and Dump V1 are unchanged.
