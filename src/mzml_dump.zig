@@ -7,6 +7,7 @@ const std = @import("std");
 const mzml = @import("zmz").mzml;
 const binary_reader = @import("binary_reader");
 const block = @import("block");
+const codec = @import("codec");
 
 // One record above the format's peak limit cannot be encoded, so its arrays are never read whole.
 // An f64 array of that many values takes 4 MiB; its Base64 text, with line breaks, stays under 8 MiB.
@@ -113,7 +114,7 @@ pub fn dump(io: std.Io, allocator: std.mem.Allocator, input_path: []const u8, ou
         if (ms_level == 2) summary.ms2 += 1;
     }
     try out.flush();
-    try atomic.replace(io);
+    try codec.publish(io, &atomic);
     return summary;
 }
 

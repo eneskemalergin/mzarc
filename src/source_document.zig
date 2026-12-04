@@ -181,7 +181,7 @@ const ArchiveWriter = struct {
         try self.file_writer.interface.flush();
         const header: Header = .{ .mode = mode, .stream_len = self.stream.length, .stream_crc = self.stream.crc.final() };
         try self.atomic.file.writePositionalAll(io, &header.encode(), 0);
-        try self.atomic.replace(io);
+        try codec.publish(io, &self.atomic);
         return self.file_writer.pos;
     }
 };
@@ -208,7 +208,7 @@ pub fn encodeExact(io: std.Io, allocator: Allocator, input_path: []const u8, out
     try output.writer.interface.flush();
     const header: Header = .{ .mode = .exact, .codec = codec_blocks, .stream_len = input.length, .stream_crc = input.crc.final() };
     try atomic.file.writePositionalAll(io, &header.encode(), 0);
-    try atomic.replace(io);
+    try codec.publish(io, &atomic);
     return .{ .mode = .exact, .source_bytes = input.length, .archive_bytes = output.writer.pos };
 }
 
@@ -948,7 +948,7 @@ pub fn decode(io: std.Io, allocator: Allocator, input_path: []const u8, output_p
     var file_writer = atomic.file.writer(io, &file_buffer);
     const output_bytes = try restore(allocator, &input, header, &file_writer.interface);
     try file_writer.interface.flush();
-    try atomic.replace(io);
+    try codec.publish(io, &atomic);
     return .{ .mode = header.mode, .archive_bytes = try input_file.length(io), .output_bytes = output_bytes };
 }
 

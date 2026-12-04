@@ -850,9 +850,30 @@ pub fn encodeDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8, 
     const t3 = monotonicNs(io);
     const actual_blocks = try std.math.add(u32, ms1_blocks, ms2_blocks);
     if (actual_blocks != expected_blocks) return error.BlockCountMismatch;
-    try atomic.replace(io);
+    try publish(io, &atomic);
 
     if (options.verbose_timing) printTiming("encode", &.{ "setup", "ms1_blocks", "ms2_blocks", "finalize" }, &.{ t0, t1, t2, t3, monotonicNs(io) });
+}
+
+/// Moves a finished temporary output file onto its destination. Renaming over an existing
+/// file makes btrfs and ext4 write the new file's data out before the rename returns, which
+/// can cost as much as producing the file, so an existing file is first renamed aside and
+/// removed once the new file is in place; if placing it fails, the old file is moved back. The
+/// destination never holds a partial file. Anything other than a file or a symbolic link at the
+/// destination is left to `replace`, which refuses it as before.
+pub fn publish(io: std.Io, atomic: *std.Io.File.Atomic) !void {
+    const stat = atomic.dir.statFile(io, atomic.dest_sub_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return atomic.link(io),
+        else => return err,
+    };
+    if (stat.kind != .file and stat.kind != .sym_link) return atomic.replace(io);
+    const aside = std.fmt.hex(atomic.file_basename_hex ^ 1);
+    try atomic.dir.rename(atomic.dest_sub_path, atomic.dir, &aside, io);
+    atomic.link(io) catch |err| {
+        atomic.dir.rename(&aside, atomic.dir, atomic.dest_sub_path, io) catch {};
+        return err;
+    };
+    atomic.dir.deleteFile(io, &aside) catch {};
 }
 
 fn appendBlockPeakCounts(
@@ -1003,7 +1024,7 @@ pub fn decodeToDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8
     }
     if (file_index != index.order.len) return error.SpectrumCountMismatch;
     const t2 = monotonicNs(io);
-    try atomic.replace(io);
+    try publish(io, &atomic);
 
     if (options.verbose_timing) printTiming("decode", &.{ "setup", "block_loop", "reorder" }, &.{ t0, t1, t2, monotonicNs(io) });
 }
