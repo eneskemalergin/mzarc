@@ -193,12 +193,12 @@ pub fn encodeExact(io: std.Io, allocator: Allocator, input_path: []const u8, out
     const input_file = try std.Io.Dir.cwd().openFile(io, input_path, .{});
     defer input_file.close(io);
     var input_buffer: [64 * 1024]u8 = undefined;
-    var input: HashedSource = .{ .reader = input_file.readerStreaming(io, &input_buffer) };
+    var input: CountedSource = .{ .reader = input_file.readerStreaming(io, &input_buffer) };
 
     var atomic = try std.Io.Dir.cwd().createFileAtomic(io, output_path, .{ .replace = true });
     defer atomic.deinit(io);
     var file_buffer: [64 * 1024]u8 = undefined;
-    var output: FileSink = .{ .writer = atomic.file.writer(io, &file_buffer) };
+    var output: PayloadSink = .{ .writer = atomic.file.writer(io, &file_buffer) };
     try output.writer.interface.writeAll(&@as([codec.header_len]u8, @splat(0)));
     exact.encode(allocator, input.source(), output.sink()) catch |err| return switch (err) {
         error.ReadFailed => input.reader.err orelse err,
@@ -206,41 +206,42 @@ pub fn encodeExact(io: std.Io, allocator: Allocator, input_path: []const u8, out
         else => err,
     };
     try output.writer.interface.flush();
-    const header: Header = .{ .mode = .exact, .codec = codec_blocks, .stream_len = input.length, .stream_crc = input.crc.final() };
+    const header: Header = .{ .mode = .exact, .codec = codec_blocks, .stream_len = input.length, .stream_crc = output.crc.final() };
     try atomic.file.writePositionalAll(io, &header.encode(), 0);
     try codec.publish(io, &atomic);
     return .{ .mode = .exact, .source_bytes = input.length, .archive_bytes = output.writer.pos };
 }
 
-/// The encoder's input: reads the source file, counting and CRCing it.
-const HashedSource = struct {
+/// The encoder's input: reads the source file, counting it.
+const CountedSource = struct {
     reader: std.Io.File.Reader,
-    crc: crc32.Stream = .init(0),
     length: u64 = 0,
 
-    fn source(self: *HashedSource) exact.Source {
+    fn source(self: *CountedSource) exact.Source {
         return .{ .ctx = self, .read = read };
     }
 
     fn read(ctx: *anyopaque, buf: [*]u8, len: usize) callconv(.c) isize {
-        const self: *HashedSource = @ptrCast(@alignCast(ctx));
+        const self: *CountedSource = @ptrCast(@alignCast(ctx));
         const n = self.reader.interface.readSliceShort(buf[0..@min(len, std.math.maxInt(isize))]) catch return -1;
-        self.crc.update(buf[0..n]);
         self.length += n;
         return @intCast(n);
     }
 };
 
-/// The encoder's output: the archive file after its header.
-const FileSink = struct {
+/// The encoder's output: the archive file after its header. The block stream's header CRC
+/// covers these payload bytes, which are several times fewer than the document's.
+const PayloadSink = struct {
     writer: std.Io.File.Writer,
+    crc: crc32.Stream = .init(0),
 
-    fn sink(self: *FileSink) exact.Sink {
+    fn sink(self: *PayloadSink) exact.Sink {
         return .{ .ctx = self, .write = write };
     }
 
     fn write(ctx: *anyopaque, bytes: [*]const u8, len: usize) callconv(.c) bool {
-        const self: *FileSink = @ptrCast(@alignCast(ctx));
+        const self: *PayloadSink = @ptrCast(@alignCast(ctx));
+        self.crc.update(bytes[0..len]);
         self.writer.interface.writeAll(bytes[0..len]) catch return false;
         return true;
     }
@@ -982,49 +983,50 @@ fn restore(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out
     return output.position;
 }
 
-/// Restores a block-stream archive, checking the document's length and CRC-32.
+/// Restores a block-stream archive, checking the payload's CRC-32 and the document's length.
 fn restoreBlocks(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out: *std.Io.Writer) !u64 {
-    var source: ArchiveSource = .{ .reader = input };
-    var sink: HashedSink = .{ .writer = out };
+    var source: PayloadSource = .{ .reader = input };
+    var sink: CountedSink = .{ .writer = out };
     exact.decode(allocator, source.source(), sink.sink()) catch |err| return switch (err) {
         error.ReadFailed => input.err orelse err,
         error.WriteFailed => error.WriteFailed,
         error.InvalidArchive => error.InvalidRecord,
         else => err,
     };
+    if (source.crc.final() != header.stream_crc) return error.StreamChecksumMismatch;
     if (sink.length != header.stream_len) return error.StreamLengthMismatch;
-    if (sink.crc.final() != header.stream_crc) return error.StreamChecksumMismatch;
     return sink.length;
 }
 
-/// The decoder's input: the archive after its header.
-const ArchiveSource = struct {
+/// The decoder's input: the archive's payload after its header, CRCed as it is read (the
+/// decoder reads it to its end).
+const PayloadSource = struct {
     reader: *std.Io.File.Reader,
+    crc: crc32.Stream = .init(0),
 
-    fn source(self: *ArchiveSource) exact.Source {
+    fn source(self: *PayloadSource) exact.Source {
         return .{ .ctx = self, .read = read };
     }
 
     fn read(ctx: *anyopaque, buf: [*]u8, len: usize) callconv(.c) isize {
-        const self: *ArchiveSource = @ptrCast(@alignCast(ctx));
+        const self: *PayloadSource = @ptrCast(@alignCast(ctx));
         const n = self.reader.interface.readSliceShort(buf[0..@min(len, std.math.maxInt(isize))]) catch return -1;
+        self.crc.update(buf[0..n]);
         return @intCast(n);
     }
 };
 
-/// The decoder's output: the restored document, counted and CRCed on its way out.
-const HashedSink = struct {
+/// The decoder's output: the restored document, counted on its way out.
+const CountedSink = struct {
     writer: *std.Io.Writer,
-    crc: crc32.Stream = .init(0),
     length: u64 = 0,
 
-    fn sink(self: *HashedSink) exact.Sink {
+    fn sink(self: *CountedSink) exact.Sink {
         return .{ .ctx = self, .write = write };
     }
 
     fn write(ctx: *anyopaque, bytes: [*]const u8, len: usize) callconv(.c) bool {
-        const self: *HashedSink = @ptrCast(@alignCast(ctx));
-        self.crc.update(bytes[0..len]);
+        const self: *CountedSink = @ptrCast(@alignCast(ctx));
         self.length += len;
         self.writer.writeAll(bytes[0..len]) catch return false;
         return true;

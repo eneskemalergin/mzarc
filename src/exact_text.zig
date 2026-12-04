@@ -608,6 +608,8 @@ pub const Runs = struct {
 /// Read side of the columns: one cursor per slot into the decoded column bytes.
 pub const Columns = struct {
     bytes: []const u8,
+    /// Per slot, its entry in `slots`, or `empty_slot` when it holds no values this block.
+    index: []u32,
     slots: []Slot,
     /// Render space for integer and float slots, with 32 bytes of slack at the end.
     area: []u8,
@@ -640,6 +642,8 @@ pub const Columns = struct {
         pending: ?[]const u8 = null,
     };
 
+    const empty_slot = std.math.maxInt(u32);
+
     /// Integer and float values are rendered `batch` at a time into the slot's area part.
     const batch = 8;
     const part = batch * 49;
@@ -649,26 +653,44 @@ pub const Columns = struct {
         const n64 = try getVarint(data, &p);
         if (n64 > data.len) return error.BadColumns;
         const n: usize = @intCast(n64);
-        const slots = try gpa.alloc(Slot, n);
-        errdefer gpa.free(slots);
-        @memset(slots, .{});
+        // Most slots are empty in any one block, so only the others get read state.
+        const header = p;
+        var filled: usize = 0;
         var lens_total: usize = 0;
-        for (slots) |*sl| {
+        for (0..n) |_| {
             const kd = try getVarint(data, &p);
-            if (kd > 2) return error.BadColumns;
-            sl.kind = @intCast(kd);
             const len = try getVarint(data, &p);
-            if (len > data.len) return error.BadColumns;
-            sl.end = @intCast(len);
+            if (kd > 2 or len > data.len or (len == 0 and kd != 0)) return error.BadColumns;
+            filled += @intFromBool(len != 0);
             lens_total += @intCast(len);
         }
         if (data.len - p != lens_total) return error.BadColumns;
+        const index = try gpa.alloc(u32, n);
+        errdefer gpa.free(index);
+        const slots = try gpa.alloc(Slot, filled);
+        errdefer gpa.free(slots);
         var at = p;
-        for (slots) |*sl| {
-            sl.cursor = at;
-            at += sl.end;
-            sl.end = at;
-            sl.col_end = at;
+        p = header;
+        var k: usize = 0;
+        var rendered: usize = 0;
+        for (index) |*ix| {
+            const kd: u8 = @intCast(try getVarint(data, &p));
+            const len: usize = @intCast(try getVarint(data, &p));
+            if (len == 0) {
+                ix.* = empty_slot;
+                continue;
+            }
+            ix.* = @intCast(k);
+            const sl = &slots[k];
+            k += 1;
+            sl.* = .{ .kind = kd, .cursor = at, .end = at + len, .col_end = at + len };
+            at += len;
+            if (sl.kind != 0) {
+                sl.rbase = rendered * part;
+                sl.rpos = sl.rbase;
+                sl.rend = sl.rbase;
+                rendered += 1;
+            }
             if (sl.kind == 2) {
                 // count, mode, then layout, digit-count and bits streams, then escapes.
                 var q = sl.cursor;
@@ -680,10 +702,10 @@ pub const Columns = struct {
                 var starts: [3]usize = undefined;
                 var ends: [3]usize = undefined;
                 for (&starts, &ends) |*st, *en| {
-                    const len = try getVarint(col, &q);
-                    if (len > col.len - q) return error.BadColumns;
+                    const plen = try getVarint(col, &q);
+                    if (plen > col.len - q) return error.BadColumns;
                     st.* = q;
-                    q += @intCast(len);
+                    q += @intCast(plen);
                     en.* = q;
                 }
                 const w: usize = if (sl.mode & mode_wide != 0) 8 else 4;
@@ -699,18 +721,12 @@ pub const Columns = struct {
                 sl.values = nbits / w;
             }
         }
-        var rendered: usize = 0;
-        for (slots) |*sl| if (sl.kind != 0) {
-            sl.rbase = rendered * part;
-            sl.rpos = sl.rbase;
-            sl.rend = sl.rbase;
-            rendered += 1;
-        };
         const area = try gpa.alloc(u8, rendered * part + 32);
-        return .{ .bytes = data, .slots = slots, .area = area };
+        return .{ .bytes = data, .index = index, .slots = slots, .area = area };
     }
 
     pub fn deinit(self: *Columns, gpa: Allocator) void {
+        gpa.free(self.index);
         gpa.free(self.slots);
         gpa.free(self.area);
     }
@@ -754,8 +770,10 @@ pub const Columns = struct {
 
     /// The next value of `slot` as text; valid until the next call.
     pub fn next(self: *Columns, slot: u64) ![]const u8 {
-        if (slot >= self.slots.len) return error.BadSlot;
-        const sl = &self.slots[@intCast(slot)];
+        if (slot >= self.index.len) return error.BadSlot;
+        const ix = self.index[@intCast(slot)];
+        if (ix == empty_slot) return error.BadColumns;
+        const sl = &self.slots[ix];
         switch (sl.kind) {
             0 => {
                 // `bytes` carries 16 bytes of padding, so one vector compare finds most newlines.
@@ -1027,7 +1045,7 @@ test "[fuzz] - [exact text model]: damaged columns read as errors or values, nev
         for (0..1 + r.uintLessThan(usize, 3)) |_| bad[r.uintLessThan(usize, n)] = r.int(u8);
         var cols = Columns.init(gpa, bad[0..n]) catch continue;
         defer cols.deinit(gpa);
-        for (0..cols.slots.len) |slot| {
+        for (0..cols.index.len) |slot| {
             for (0..300) |_| _ = cols.next(slot) catch break;
         }
     }
