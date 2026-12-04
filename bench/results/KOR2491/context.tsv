@@ -1,0 +1,29 @@
+kind	benchmark
+source	<data root>/KOR2491.mzML
+source_name	KOR2491.mzML
+mzml_bytes	78274207
+dump_bytes	207765848
+spectra	1004
+peaks	17311478
+ms1	1004
+ms2	0
+measured	2026-12-04T05:23:05-07:00
+cpu	AMD Ryzen 9 3950X 16-Core Processor
+host	Linux 7.3.6-200.fc44.x86_64 x86_64 GNU/Linux
+governor	schedutil
+load_start	3.69 2.95 2.98
+load_end	1.99 2.45 2.74
+samples	5
+threads	4
+mzarc	0.5.0
+commit	7eef7ac
+zig	0.16.0
+zmz	0.2.0
+zebrac	zebrac 0.6.2
+gzip	gzip 1.14
+pigz	pigz 2.8
+zstd	zstd 1.6.0
+xz	xz 5.8.2
+mscompress	MScompress 1.0.16
+jq	jq-1.8.1
+matplotlib	matplotlib 3.11.2

@@ -31,6 +31,11 @@ SPECTRA = ["mzarc spectra", "MScompress"]
 EXACT_PEERS = ["gzip -6", "zstd -3", "xz -6"]
 
 
+def in_words(n):
+    """A small count in words."""
+    return ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][n] if n < 10 else str(n)
+
+
 def cell(value, fmt):
     """A table cell; `n/a` for a method the input's run could not measure."""
     return "n/a" if value is None else fmt(value)
@@ -184,7 +189,7 @@ class Summary:
 
     def write(self):
         out = ["<!-- markdownlint-disable MD013 MD033 MD041 -->", "", "# Benchmarks", "",
-               "How mzarc compares with the tools people use to shrink mzML files, on six inputs of different "
+               f"How mzarc compares with the tools people use to shrink mzML files, on {in_words(len(self.inputs))} inputs of different "
                "shapes. Every method reads the mzML file and every size and speed is relative to it, so the rows "
                "compare directly. Each input's report holds the detail: the parallel runs, timing spread, the "
                "steps of the spectra path, and the commands that check an archive.", ""]

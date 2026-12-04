@@ -2,6 +2,3 @@ label	file	dataset	shape
 15HCD	15HCD_1.mzML	PXD075509	negative mode, the reference input
 KOR2491	KOR2491.mzML	-	profile spectra
 crosslink	20080_L8B1_crosslink_1.mzML	PXD070424	profile, large spectra
-DIA	20231123_DIA_ASD_ADHD_sample_B01_12.mzML	PXD060810	Thermo SWATH-DIA
-Astral	20240614_Astral_Neo6_TH026_AU25_DI_run69p2_H460_50SPD_E3.mzML	-	Orbitrap Astral
-PASEF	DDA_30min_200ng_QCPlasma_Slot1-36_1_4363.mzml	PXD053748	Bruker DDA-PASEF, ion mobility

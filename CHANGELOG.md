@@ -25,7 +25,7 @@ This release gives exact mzML archives a new codec: a stream of blocks that spli
 - **Benchmarking:**
   - The harness moves to `bench/` and measures every method from the mzML file, in three groups: whole-document archives, spectra-only archives, and lossy archives. A spectra-only mzarc time includes the `mzarc dump` conversion, and the general-purpose compressors no longer run on the Dump V1 file.
   - When MScompress's own round trip fails its check on an input, the report lists it as not measured, with the reason, and the run goes on.
-  - `bench/README.md` compares six inputs, each with its own report. The figures come in light and dark versions that follow the reader's theme; matplotlib in a pinned `bench/venv` draws them instead of gnuplot.
+  - `bench/README.md` compares three inputs (15HCD, KOR2491, crosslink), each with its own report. The figures come in light and dark versions that follow the reader's theme; matplotlib in a pinned `bench/venv` draws them instead of gnuplot.
 
 ### Fixed
 

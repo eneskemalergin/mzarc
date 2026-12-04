@@ -10,7 +10,7 @@
 
 <p align="center">
   Domain-specific compression for mzML-derived mass spectrometry spectra.<br />
-  On the current reference file: 75.55 MiB mzML to a 14.46 MiB lossless archive with an exact retained-field round trip.
+  On the reference file: 75.55 MiB of mzML to a 22.67 MiB archive that restores it byte for byte, smaller than xz -6.
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@ mzML -> mzarc encode -> .mzarc -> mzarc decode -> mzML
 mzML -> mzarc dump -> Dump V1 -> mzarc encode -> .mzarc -> mzarc decode -> Dump V1
 ```
 
-- **mzML documents.** Exact mode restores the source file byte for byte. Lossy mode quantizes spectrum m/z (f64) and intensity arrays and changes nothing else; m/z arrays whose values are f32 stored as f64, as many instruments write them, come back exact: metadata, identifiers, other arrays, chromatograms, and XML text stay as they were, and decode rebuilds `encodedLength`, the index offsets, and `fileChecksum` for the new byte positions. The decoded document carries no marker of the lossy step; only the archive records it, so keep or label lossy outputs yourself. On the 75.55 MiB reference file, exact mode writes 31.77% of the source and lossy mode 20.10%.
+- **mzML documents.** Exact mode restores the source file byte for byte. Lossy mode quantizes spectrum m/z (f64) and intensity arrays and changes nothing else; m/z arrays whose values are f32 stored as f64, as many instruments write them, come back exact: metadata, identifiers, other arrays, chromatograms, and XML text stay as they were, and decode rebuilds `encodedLength`, the index offsets, and `fileChecksum` for the new byte positions. The decoded document carries no marker of the lossy step; only the archive records it, so keep or label lossy outputs yourself. On the 75.55 MiB reference file, exact mode writes 30.00% of the source and lossy mode 20.56% ([bench/README.md](bench/README.md)).
 - **Dump V1 spectra.** Spectrum-aware transforms and entropy coding compress the fields Dump V1 retains, one active block at a time, with a lossless mode and a controlled lossy intensity mode.
 
 The `.mzarc` 1.0 format remains under development, so no mode is use-ready yet.
@@ -94,30 +94,35 @@ The release build installs a stripped ReleaseFast binary for the host architectu
 
 ## Benchmark
 
-The [reference report](https://github.com/eneskemalergin/mzarc/blob/main/benchmark/report.md) measures `15HCD_1.mzML` from PXD075509: 9,001 spectra and 2,668,458 peaks. Each operation has five measured samples after one warmup. Rows marked `[P]` use four workers; mzarc remains single-threaded.
+[bench/README.md](bench/README.md) compares mzarc with gzip, zstd, xz, and MScompress on three inputs of different shapes, every method reading the mzML file; each input has its own report with the parallel runs, timing spread, and validation commands. Single-threaded results for the byte-exact document archives:
 
-| Representation           | Size      | Relative to original mzML |
-| ------------------------ | --------: | ------------------------: |
-| Original mzML            | 75.55 MiB |                   100.00% |
-| mzarc exact (document)   | 24.00 MiB |                    31.77% |
-| mzarc lossy (document)   | 15.18 MiB |                    20.10% |
-| Dump V1 retained fields  | 30.78 MiB |                    40.74% |
-| mzarc lossless (Dump V1) | 14.46 MiB |                    19.14% |
+| Input     | mzarc exact | Smallest peer | mzarc decode (MiB/s) | zstd -3 decode (MiB/s) | mzarc decode RSS (MiB) |
+| --------- | ----------: | ------------: | -------------------: | ---------------------: | ---------------------: |
+| 15HCD     |      30.00% |        30.96% |                  891 |                    939 |                   4.55 |
+| KOR2491   |      70.99% |        71.99% |                  671 |                    651 |                   3.45 |
+| crosslink |      70.61% |        71.05% |                  832 |                    638 |                   4.25 |
 
-Against the shared Dump V1 input, mzarc writes a 14.46 MiB artifact, 46.99% of that input and 8.22% smaller than single-threaded xz. It records the fastest single-threaded encode at 217.96 MiB/s. zstd decodes faster, while gzip records lower peak RSS.
-
-On the original document, the exact archive restores every byte at 31.77% of the input, 2.62% larger than single-threaded xz; it encodes at 93.09 MiB/s and decodes at 422.28 MiB/s with at most 1.27 MiB peak RSS. The lossy archive is 36.75% smaller than the exact one. This file's m/z arrays hold f32 values, so they come back exact; the largest intensity error is 0.000643 in `log1p`, against a format-wide limit of 0.005415.
-
-The checking commands read one record or one block at a time: `validate` compares the 30.78 MiB dump with its decoded copy at 0.90 MiB peak RSS, `dump-inspect` reads it at 0.90 MiB, and `inspect` checks every block of the lossless archive at 6.43 MiB.
-
-The timings come from one five-sample run on a busy shared host (the report's run context records the load). Compare methods within the report; the absolute speeds move with host load.
+- Sizes are a share of the mzML; the smallest peer is the smallest of gzip -6, zstd -3, and xz -6 on one thread.
+- The exact archive is the smallest on all three. It decodes faster than `zstd -3` on KOR2491 and crosslink and 5% slower on 15HCD, and encodes at 303 to 434 MiB/s, 57 to 176 times faster than `xz -6`.
+- The lossy document archive is 20.56%, 44.44%, and 15.78% of the mzML on the same inputs.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/eneskemalergin/mzarc/main/benchmark/dump-summary.svg" width="900" alt="Artifact size, throughput, and peak RSS for the Dump V1 comparison" />
-  <br /><em>Dump V1 comparison. Lower is better for size and RSS; higher is better for throughput.</em>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/01-size-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="bench/summary/01-size-light.png">
+    <img src="bench/summary/01-size-light.png" alt="Archive size as a share of the mzML, per input and tool" width="100%">
+  </picture>
 </p>
 
-These are measured results from one file, one acquisition shape, and one host, taken under heavy unrelated background load (load average 17.2 at the start, 20.9 at the end). Every tool ran in the same batch, so the comparison stays fair, but most timings carry a wide spread; the report flags each one. It records the commands, tool versions, validation boundaries, direct-child RSS, timing spread, the original-mzML and lossy comparisons, `mzarc dump` ingest, and the checking commands.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/02-speed-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="bench/summary/02-speed-light.png">
+    <img src="bench/summary/02-speed-light.png" alt="Encode and decode speed per input and tool" width="100%">
+  </picture>
+</p>
+
+Every tool ran in the same batch on one shared host, so the comparison is fair within an input; absolute speeds move with the host's load, which each report records.
 
 ## Format and validation
 
