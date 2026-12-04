@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog" /></a>
-  <a href="https://github.com/eneskemalergin/mzarc/blob/main/benchmark/report.md"><img src="https://img.shields.io/badge/benchmark-REPORT-0066CC?style=flat-square" alt="Benchmark report" /></a>
+  <a href="https://github.com/eneskemalergin/mzarc/blob/main/bench/README.md"><img src="https://img.shields.io/badge/benchmarks-6%20inputs-0066CC?style=flat-square" alt="Benchmarks" /></a>
   <a href="https://github.com/eneskemalergin/mzarc/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues" /></a>
 </p>
 
@@ -140,10 +140,10 @@ zig build ci --release=fast --summary all
 
 The combined release gate runs ReleaseFast tests, verifies the frozen fixture, checks `mzarc dump` against a small mzML fixture, exercises adversarial, lossless, and lossy CLI round trips and exact and lossy mzML archives, and checks that damaged archives and inputs are rejected, all against the stripped binary. It does not require Python or local mzML data.
 
-The local comparison requires the peer tools described in the [repository tool notes](tools/README.md) and a local copy of the reference mzML file:
+The local comparison needs the peers in the [tool notes](tools/README.md), the plotting environment from `bench/setup.sh`, and a local copy of each mzML input; [bench/README.md](bench/README.md#run-it) gives the commands:
 
 ```bash
-bash tools/benchmark.sh ~/Github/data/mzml/PXD075509/15HCD_1.mzML
+bash bench/run.sh --samples 5 ~/Github/data/mzml/PXD075509/15HCD_1.mzML
 ```
 
 Repository responsibilities stay narrow:
@@ -152,8 +152,8 @@ Repository responsibilities stay narrow:
 src/         Zig codec and CLI
 test/        Unit, property, malformed-input, fixture, and CLI data
 vendor/      wthecksum crc32, vendored unchanged
-tools/       Local benchmark, smoke, and peer-build commands
-benchmark/   Reference report, its TSV rows, and summary figures
+tools/       Smoke test and peer-build commands
+bench/       Benchmark harness, per-input reports and rows, and summary figures
 ```
 
 Real-data inputs live outside the repository; the benchmark reads them from `~/Github/data/mzml` unless `MZARC_DATA` names another root.

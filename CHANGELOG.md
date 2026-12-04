@@ -10,6 +10,9 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 - **Repository:**
   - Replaces the README logo with mzArc's mark from the data utilities' family: an archive box cinched by an amber strap, a mass spectrum on its front, standing on the family's feet with the Zig Z. The divider becomes the family's chain of XML elements, set after the header and before the haiku. `assets/` also carries the wide header (`alt/`) and the social card. `NOTICE` names every file in `assets/` as adapting the Zig logo (CC BY-SA 4.0).
+- **Benchmarking:**
+  - The harness moves to `bench/` and measures every method from the mzML file, in three groups: whole-document archives, spectra-only archives, and lossy archives. A spectra-only mzarc time includes the `mzarc dump` conversion, and the general-purpose compressors no longer run on the Dump V1 file.
+  - `bench/README.md` compares six inputs, each with its own report. The figures come in light and dark versions that follow the reader's theme; matplotlib in a pinned `bench/venv` draws them instead of gnuplot.
 
 ## [0.4.1] - 2026-11-23
 
