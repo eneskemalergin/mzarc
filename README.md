@@ -51,7 +51,7 @@ The `.mzarc` 1.0 format remains under development, so no mode is use-ready yet.
 
 ## Quick start
 
-mzarc uses Zig 0.16.0 from `PATH`. The first build fetches zmz 0.1.1 and its zipir 0.3.1 dependency by URL and hash; wthecksum `crc32` is vendored in `vendor/crc32`. Building, testing, and running mzarc do not require Python.
+mzarc uses Zig 0.16.0 from `PATH`. The first build fetches zmz 0.2.0 and its zipir 0.5.0 dependency by URL and hash; wthecksum `crc32` is vendored in `vendor/crc32`. Building, testing, and running mzarc do not require Python.
 
 ```bash
 zig build --release=fast

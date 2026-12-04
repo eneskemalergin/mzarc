@@ -8,6 +8,8 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ### Changed
 
+- **Dependencies:**
+  - Builds on zmz 0.2.0 with zipir 0.5.0 (were 0.1.1 and 0.3.1). Dump V1 output, Dump V1 archives, and every restored document are unchanged. `NOTICE` follows zmz's: zipir's libdeflate notice now covers its Huffman loop, and the libzstd notice is added for zipir's zstd code, which mzarc does not call yet.
 - **Repository:**
   - Replaces the README logo with mzArc's mark from the data utilities' family: an archive box cinched by an amber strap, a mass spectrum on its front, standing on the family's feet with the Zig Z. The divider becomes the family's chain of XML elements, set after the header and before the haiku. `assets/` also carries the wide header (`alt/`) and the social card. `NOTICE` names every file in `assets/` as adapting the Zig logo (CC BY-SA 4.0).
 - **Benchmarking:**
