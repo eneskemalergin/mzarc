@@ -180,6 +180,30 @@ EOF
     rows=$(wc -l <"$benchmark_check_root/success/context.tsv")
     ((rows > 20)) || fail 'sanity run did not retain its run context'
     echo 'PASS benchmark check: complete sanity run'
+
+    # A peer whose decoded document fails the check is reported as not measured; the run finishes.
+    mkdir "$benchmark_check_root/fake-mscompress"
+    cat >"$benchmark_check_root/fake-mscompress/mscompress" <<'FAKE'
+#!/usr/bin/env bash
+if [[ $1 == --json ]]; then
+    printf '{"version":"0.0.0"}\n'
+    exit 0
+fi
+printf '<mzML><binary>\n' >"$4"
+FAKE
+    chmod +x "$benchmark_check_root/fake-mscompress/mscompress"
+    if ! output=$(env MZARC_BENCH_CHECKING=true \
+        MZARC_BENCH_MSCOMPRESS="$benchmark_check_root/fake-mscompress/mscompress" \
+        bash "$self" --sanity --samples 1 --output "$benchmark_check_root/peer-failure" "$tiny" 2>&1); then
+        printf '%s\n' "$output" >&2
+        fail 'run with a failing peer'
+    fi
+    report_text=$(<"$benchmark_check_root/peer-failure/report.md")
+    [[ "$report_text" == *'Not measured'* && "$report_text" == *'`MScompress -t1`: its decoded mzML does not parse'* ]] || \
+        fail 'report does not list the failing peer'
+    rows=$(wc -l <"$benchmark_check_root/peer-failure/failures.tsv")
+    ((rows == 2)) || fail 'run did not record both MScompress failures'
+    echo 'PASS benchmark check: failing peer reported as not measured'
 }
 
 if [[ ${1:-} == --check ]]; then
@@ -402,10 +426,13 @@ readonly rows_exact="$output_dir/exact.tsv"
 readonly rows_spectra="$output_dir/spectra.tsv"
 readonly rows_lossy="$output_dir/lossy.tsv"
 readonly lossy_errors="$output_dir/lossy-errors.tsv"
+# Peer methods whose untimed round trip failed: method, then the reason. They are not timed.
+readonly failures="$output_dir/failures.tsv"
 readonly rows_steps="$output_dir/steps.tsv"
 : >"$rows_exact"
 : >"$rows_spectra"
 : >"$rows_lossy"
+: >"$failures"
 : >"$lossy_errors"
 : >"$rows_steps"
 
@@ -824,10 +851,20 @@ run_mscompress() {
     local work="$scratch/mscompress-$suffix"
     mkdir -p "$work"
 
-    "$mscompress" -t "$workers" "$scratch/source.mzML" "$work/archive.msz"
-    "$mscompress" -t "$workers" "$work/archive.msz" "$work/decoded.mzML"
-    "$mzarc" dump "$work/decoded.mzML" -o "$work/decoded.bin" >/dev/null
-    cmp "$scratch/source.bin" "$work/decoded.bin"
+    # A peer whose output fails the check is recorded as not measured, and the run goes on.
+    if ! "$mscompress" -t "$workers" "$scratch/source.mzML" "$work/archive.msz" ||
+        ! "$mscompress" -t "$workers" "$work/archive.msz" "$work/decoded.mzML"; then
+        printf '%s\t%s\n' "$label" 'it exited with an error' >>"$failures"
+        return 0
+    fi
+    if ! "$mzarc" dump "$work/decoded.mzML" -o "$work/decoded.bin" >/dev/null 2>"$work/dump.err"; then
+        printf '%s\t%s\n' "$label" "its decoded mzML does not parse ($(head -c 160 "$work/dump.err" | tr '\t\n' '  '))" >>"$failures"
+        return 0
+    fi
+    if ! cmp -s "$scratch/source.bin" "$work/decoded.bin"; then
+        printf '%s\t%s\n' "$label" 'its decoded spectra differ from the source' >>"$failures"
+        return 0
+    fi
 
     measure "spectra-mscompress-$suffix-encode" "$mscompress" -t "$workers" "$scratch/source.mzML" "$work/archive.msz"
     measure "spectra-mscompress-$suffix-decode" "$mscompress" -t "$workers" "$work/archive.msz" "$work/decoded.mzML"

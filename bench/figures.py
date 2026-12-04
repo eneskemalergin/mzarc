@@ -85,6 +85,9 @@ def load_result(directory):
         for k in STEP_COLUMNS[1:]:
             r[k] = float(r[k]) if r[k] != "" else None
     errors = read_rows(d / "lossy-errors.tsv", ERROR_COLUMNS)
+    # Peer methods the run could not measure, with the reason; absent in older runs.
+    failed = d / "failures.tsv"
+    ctx["failures"] = read_rows(failed, ["method", "reason"]) if failed.exists() else []
     return ctx, sections, steps, errors
 
 

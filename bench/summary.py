@@ -31,6 +31,11 @@ SPECTRA = ["mzarc spectra", "MScompress"]
 EXACT_PEERS = ["gzip -6", "zstd -3", "xz -6"]
 
 
+def cell(value, fmt):
+    """A table cell; `n/a` for a method the input's run could not measure."""
+    return "n/a" if value is None else fmt(value)
+
+
 class Summary:
     def __init__(self, bench):
         self.bench = Path(bench)
@@ -41,12 +46,19 @@ class Summary:
             ctx, sections, steps, errors = fx.load_result(self.bench / "results" / i["label"])
             rows = {}
             for kind, method, label, _ in TOOLS:
-                rows[label] = next(r for r in sections[kind] if r["method"] == method)
+                # None when the run could not measure the method (its failures.tsv says why).
+                rows[label] = next((r for r in sections[kind] if r["method"] == method), None)
             self.data[i["label"]] = dict(ctx=ctx, rows=rows, steps=steps, errors=errors, sections=sections)
         self.labels = [i["label"] for i in self.inputs]
 
     def value(self, label, tool, key):
-        return self.data[label]["rows"][tool][key]
+        row = self.data[label]["rows"][tool]
+        return None if row is None else row[key]
+
+    def failures(self):
+        """One line per method an input's run could not measure."""
+        return [f"- **{label}:** `{f['method']}` is not measured: {f['reason']}."
+                for label in self.labels for f in self.data[label]["ctx"]["failures"]]
 
     # ---- figures ------------------------------------------------------------
 
@@ -58,10 +70,12 @@ class Summary:
         values = []
         for y, label in zip(ys, self.labels):
             row = [self.value(label, tool, key) for tool in tools]
-            values += row
+            values += [v for v in row if v is not None]
             # Each tool keeps its own lane inside the input's band, so equal values stay visible.
             lanes = [y + 0.3 - 0.6 * k / max(1, len(tools) - 1) for k in range(len(tools))]
             for tool, v, lane in zip(tools, row, lanes):
+                if v is None:
+                    continue
                 own = fx.is_mzarc(tool)
                 color = t["accent"] if own else t["peer"]
                 ax.plot(v, lane, marker[tool], markersize=8.5, markerfacecolor=color,
@@ -157,6 +171,8 @@ class Summary:
                                      f"- **{label}:** `{peer}` is {100 * (own - other) / own:.1f}% smaller than "
                                      "`mzarc exact`.")
             own, other = self.data[label]["rows"]["mzarc spectra"], self.data[label]["rows"]["MScompress"]
+            if other is None:
+                continue
             if other["bytes"] < own["bytes"]:
                 lines.append(f"- **{label}:** `MScompress -t1` is {100 * (own['bytes'] - other['bytes']) / own['bytes']:.1f}% "
                              "smaller than `mzarc spectra`.")
@@ -180,17 +196,17 @@ class Summary:
         out += ["", "## Size", "", fx.picture("summary/01-size", "Archive size as a share of the mzML, per input "
                                               "and tool"), ""]
         out += self.table(["Input"] + DOCUMENT + SPECTRA, [
-            [label] + [pct(self.value(label, tool, "percent")) for tool in DOCUMENT + SPECTRA]
+            [label] + [cell(self.value(label, tool, "percent"), pct) for tool in DOCUMENT + SPECTRA]
             for label in self.labels])
         out += ["", "- Archive size as a share of the mzML file. The first five restore the whole document, byte "
                 "exact except `mzarc lossy`; `mzarc spectra` and MScompress restore the spectra only.",
                 "- `mzarc lossy` keeps m/z and intensity within the format's bounds; each report gives the largest "
-                "error observed.", ""]
+                "error observed."] + self.failures() + [""]
         tools = ["mzarc exact", "gzip -6", "zstd -3", "xz -6", "mzarc spectra", "MScompress"]
         out += ["## Speed", "", fx.picture("summary/02-speed", "Encode and decode speed per input and tool"), ""]
         for key, words in (("enc_rate", "Encode"), ("dec_rate", "Decode")):
             out += self.table([f"{words} (MiB/s)"] + tools, [
-                [label] + [num(self.value(label, tool, key), 1) for tool in tools] for label in self.labels])
+                [label] + [cell(self.value(label, tool, key), lambda v: num(v, 1)) for tool in tools] for label in self.labels])
             out += [""]
         out += ["- MiB of mzML per second at the median wall time, every tool on one thread.",
                 "- `mzarc spectra` includes `mzarc dump`, the mzML conversion, in its encode; it decodes to Dump V1 "
@@ -198,7 +214,7 @@ class Summary:
         out += ["## Memory", "", fx.picture("summary/03-memory", "Peak memory per input and tool"), ""]
         for key, words in (("enc_rss", "Encode"), ("dec_rss", "Decode")):
             out += self.table([f"{words} RSS (MiB)"] + tools, [
-                [label] + [num(self.value(label, tool, key)) for tool in tools] for label in self.labels])
+                [label] + [cell(self.value(label, tool, key), num) for tool in tools] for label in self.labels])
             out += [""]
         out += ["- Median peak resident set size; `mzarc spectra` shows the larger of its two steps.", ""]
         out += ["## Where mzarc is not best", "",

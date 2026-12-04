@@ -70,7 +70,8 @@ class Report:
         self.lines = []
 
     def row(self, kind, method):
-        return next(r for r in self.sections[kind] if r["method"] == method)
+        """The row of `method`, or None when the run could not measure it (`failures.tsv`)."""
+        return next((r for r in self.sections[kind] if r["method"] == method), None)
 
     def out(self, *lines):
         self.lines.extend(lines)
@@ -102,13 +103,20 @@ class Report:
         spectra = self.row("spectra", "mzarc spectra")
         ms = self.row("spectra", "MScompress -t1")
         dump = next(s for s in self.steps if s["step"] == "mzarc dump")
-        self.out(
-            f"- **Spectra only:** `mzarc dump` then `mzarc encode` keep the Dump V1 fields in "
-            f"{num(fx.mib(spectra['bytes']))} MiB, {pct(spectra['percent'])} of the mzML, "
-            f"{versus(spectra['bytes'], ms['bytes'])} `MScompress -t1` ({pct(ms['percent'])}). Counting the "
-            f"{num(dump['ms'] / 1000, 3)} s conversion, the path runs at {num(spectra['enc_rate'])} MiB/s of mzML, "
-            f"{times(spectra['enc_rate'], ms['enc_rate'])} `MScompress -t1`; decoding returns Dump V1 records, "
-            f"where MScompress writes an mzML document.")
+        if ms is None:
+            self.out(
+                f"- **Spectra only:** `mzarc dump` then `mzarc encode` keep the Dump V1 fields in "
+                f"{num(fx.mib(spectra['bytes']))} MiB, {pct(spectra['percent'])} of the mzML. Counting the "
+                f"{num(dump['ms'] / 1000, 3)} s conversion, the path runs at {num(spectra['enc_rate'])} MiB/s of mzML. "
+                f"`MScompress -t1` is not measured on this input (see Not measured).")
+        else:
+            self.out(
+                f"- **Spectra only:** `mzarc dump` then `mzarc encode` keep the Dump V1 fields in "
+                f"{num(fx.mib(spectra['bytes']))} MiB, {pct(spectra['percent'])} of the mzML, "
+                f"{versus(spectra['bytes'], ms['bytes'])} `MScompress -t1` ({pct(ms['percent'])}). Counting the "
+                f"{num(dump['ms'] / 1000, 3)} s conversion, the path runs at {num(spectra['enc_rate'])} MiB/s of mzML, "
+                f"{times(spectra['enc_rate'], ms['enc_rate'])} `MScompress -t1`; decoding returns Dump V1 records, "
+                f"where MScompress writes an mzML document.")
         lossy = self.row("lossy", "mzarc lossy")
         err = {e["method"]: e for e in self.errors}["mzarc lossy"]
         mz = ("m/z unchanged (its arrays hold f32 values, which the profile restores exactly)"
@@ -184,6 +192,11 @@ class Report:
                  "byte with the reference dump.", "")
         self.main_table(self.sections["spectra"])
         self.timing_table(self.sections["spectra"])
+        if self.ctx["failures"]:
+            self.out("Not measured, because the method's own output failed the check above:", "")
+            for f in self.ctx["failures"]:
+                self.out(f"- `{f['method']}`: {f['reason']}.")
+            self.out("")
         self.out("## Lossy archives", "",
                  "The lossy archives trade bounded m/z and intensity error for size; the exact archive is the "
                  "first row for reference. `mzarc spectra lossy` adds the measured `mzarc dump` to its encode, like "
