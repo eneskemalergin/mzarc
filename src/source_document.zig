@@ -154,7 +154,7 @@ const ArchiveWriter = struct {
     fn open(self: *ArchiveWriter, io: std.Io, allocator: Allocator, path: []const u8) !void {
         self.atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
         errdefer self.atomic.deinit(io);
-        self.compressor = try zlib.Compressor.init(allocator, .dense);
+        self.compressor = try zlib.Compressor.init(allocator, .even);
         errdefer self.compressor.deinit();
         self.file_writer = self.atomic.file.writer(io, &self.file_buffer);
         try self.file_writer.interface.writeAll(&@as([codec.header_len]u8, @splat(0)));
