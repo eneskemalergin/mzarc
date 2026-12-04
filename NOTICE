@@ -76,12 +76,12 @@ OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWA
 
 == Zig logo (CC BY-SA 4.0), the logo files in assets/ ==
 
-The Z in the separator files in assets/ (footer-dark.svg and footer-light.svg) is the logomark of
-the Zig logo, https://github.com/ziglang/logo, by the Zig Software Foundation, licensed under the
-Creative Commons Attribution-ShareAlike 4.0 International License,
+The Z in every file in assets/ (the icon, the README and wide logos, the footers, and the social
+card) is the logomark of the Zig logo, https://github.com/ziglang/logo, by the Zig Software
+Foundation, licensed under the Creative Commons Attribution-ShareAlike 4.0 International License,
 https://creativecommons.org/licenses/by-sa/4.0/.
 
-Changes: the Z is scaled and recolored, and combined with mzarc's own drawing. These adapted files,
-and the logo files beside them in assets/, are licensed under CC BY-SA 4.0 as well, not under the
-MIT License; they are not compiled into the executable, and the assets/ directory is not part of the
-Zig package. The material is provided as is, without warranties, as the license states.
+Changes: the Z is scaled and recolored, and combined with mzarc's own drawing. These adapted files
+are licensed under CC BY-SA 4.0 as well, not under the MIT License; they are not compiled into the
+executable, and the assets/ directory is not part of the Zig package. The material is provided as
+is, without warranties, as the license states.

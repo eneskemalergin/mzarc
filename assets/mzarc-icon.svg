@@ -1,9 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="title description">
-  <title id="title">mzarc</title>
-  <desc id="description">Warm XML brackets enclose a profile spectrum and a small MS DATA label, with an orange stack of narrowing bars below for compression.</desc>
+  <title id="title">mzArc</title>
+  <desc id="description">An archive box cinched by an orange strap and buckle; its sides draw in under the strap, packed smaller with nothing lost. A mass spectrum on its front. It stands on two feet with the orange Z of the Zig logo seated between them.</desc>
   <rect x="3" y="3" width="154" height="154" rx="27" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
-  <path d="M44 39 25 80l19 41M116 39l19 41-19 41" fill="none" stroke="#f4eed7" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M51.5 80h5l2-10 2 10h6l2-26 2 26h5l2-15 2 15h6l2-39 2 39h5l2-23 2 23h10" fill="none" stroke="#f4eed7" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M0.5 0V-7.18H1.8L3 -2.97H3.03L4.22 -7.18H5.53V0H4.67V-3.89Q4.67 -4.48 4.7 -5.11Q4.72 -5.74 4.79 -6.27H4.75L3.43 -1.79H2.59L1.26 -6.28H1.22Q1.27 -5.99 1.3 -5.57Q1.33 -5.16 1.34 -4.71Q1.36 -4.27 1.36 -3.89V0ZM9.86 0.1Q9.28 0.1 8.74 -0.01Q8.21 -0.11 7.89 -0.27V-1.11Q8.26 -0.94 8.79 -0.81Q9.32 -0.67 9.88 -0.67Q11.42 -0.67 11.42 -1.93Q11.42 -2.27 11.28 -2.47Q11.14 -2.67 10.79 -2.86Q10.43 -3.05 9.79 -3.33Q9.36 -3.52 8.96 -3.75Q8.56 -3.98 8.3 -4.36Q8.05 -4.74 8.05 -5.37Q8.05 -6.29 8.66 -6.79Q9.27 -7.28 10.34 -7.28Q10.88 -7.28 11.36 -7.16Q11.85 -7.05 12.21 -6.88L11.92 -6.12Q11.57 -6.28 11.15 -6.38Q10.73 -6.47 10.32 -6.47Q9.74 -6.47 9.35 -6.22Q8.97 -5.97 8.97 -5.35Q8.97 -5 9.12 -4.77Q9.26 -4.55 9.58 -4.39Q9.91 -4.22 10.41 -4Q10.98 -3.76 11.42 -3.51Q11.86 -3.27 12.1 -2.9Q12.35 -2.54 12.35 -1.92Q12.35 -0.96 11.72 -0.43Q11.09 0.1 9.86 0.1ZM21.8 0V-7.18H23.54Q24.49 -7.18 25.19 -6.77Q25.9 -6.37 26.29 -5.59Q26.67 -4.81 26.67 -3.66Q26.67 -1.84 25.79 -0.92Q24.91 0 23.33 0ZM23.24 -0.78Q24.53 -0.78 25.14 -1.51Q25.75 -2.23 25.75 -3.63Q25.75 -5.06 25.13 -5.72Q24.51 -6.39 23.44 -6.39H22.7V-0.78ZM28.33 0 30.66 -7.21H31.61L33.95 0H33.03L32.35 -2.2H29.92L29.24 0ZM30.84 -5.15 30.18 -3.01H32.1L31.43 -5.15Q31.38 -5.32 31.29 -5.63Q31.2 -5.94 31.13 -6.25Q31.07 -5.94 30.98 -5.63Q30.89 -5.32 30.84 -5.15ZM37.72 0V-6.37H35.61V-7.18H40.73V-6.37H38.62V0ZM42.39 0 44.72 -7.21H45.67L48.02 0H47.09L46.41 -2.2H43.99L43.3 0ZM44.9 -5.15 44.24 -3.01H46.16L45.49 -5.15Q45.44 -5.32 45.35 -5.63Q45.26 -5.94 45.19 -6.25Q45.13 -5.94 45.04 -5.63Q44.95 -5.32 44.9 -5.15Z" fill="#f4eed7" transform="translate(55.74 92.75)"/>
-  <path d="M68 104h24M71 112h18M75 120h10" stroke="#f7a41d" stroke-width="3.5" stroke-linecap="round"/>
+  <rect x="30" y="26" width="100" height="19" rx="4.5" fill="#f4eed7"/>
+  <path d="M37 52H123V59C123 65 120.5 65 120.5 68C120.5 71 123 71 123 77V114.5a4 4 0 0 1-4 4H41a4 4 0 0 1-4-4V77C37 71 39.5 71 39.5 68C39.5 65 37 65 37 59Z" fill="#151515" stroke="#f4eed7" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M53 107H107M57 107v-7M63.5 107v-17M70 107v-11M76.5 107v-26M83 107v-14M89.5 107v-21M96 107v-9M102 107v-5" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="35.5" y="63" width="89" height="10" rx="1.5" fill="#f7a41d"/>
+  <rect x="71.5" y="59" width="17" height="18" rx="3" fill="#151515" stroke="#f7a41d" stroke-width="2.6"/>
+  <path d="M80 63.5V72.5" fill="none" stroke="#f7a41d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M46.75 127.3H74.65L66.7 136.8H46.75A4.75 4.75 0 0 1 46.75 127.3Z" fill="#f4eed7"/>
+  <path d="M93.6 127.3H113.25A4.75 4.75 0 0 1 113.25 136.8H85.65Z" fill="#f4eed7"/>
+  <g fill="#f7a41d" transform="translate(72.5 125.1) scale(0.1)"><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/></g>
 </svg>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 259 120" width="259" height="120" role="img" aria-labelledby="title description">
+  <title id="title">mzArc</title>
+  <desc id="description">An archive box cinched by an orange strap and buckle; its sides draw in under the strap, packed smaller with nothing lost. A mass spectrum on its front. It stands on two feet with the orange Z of the Zig logo seated between them. Beside it the name mzArc: mz in orange.</desc>
+  <g transform="translate(0 0) scale(0.75)">
+  <rect x="3" y="3" width="154" height="154" rx="27" fill="#151515" stroke="#f7a41d" stroke-width="3"/>
+  <rect x="30" y="26" width="100" height="19" rx="4.5" fill="#f4eed7"/>
+  <path d="M37 52H123V59C123 65 120.5 65 120.5 68C120.5 71 123 71 123 77V114.5a4 4 0 0 1-4 4H41a4 4 0 0 1-4-4V77C37 71 39.5 71 39.5 68C39.5 65 37 65 37 59Z" fill="#151515" stroke="#f4eed7" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M53 107H107M57 107v-7M63.5 107v-17M70 107v-11M76.5 107v-26M83 107v-14M89.5 107v-21M96 107v-9M102 107v-5" fill="none" stroke="#f4eed7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="35.5" y="63" width="89" height="10" rx="1.5" fill="#f7a41d"/>
+  <rect x="71.5" y="59" width="17" height="18" rx="3" fill="#151515" stroke="#f7a41d" stroke-width="2.6"/>
+  <path d="M80 63.5V72.5" fill="none" stroke="#f7a41d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M46.75 127.3H74.65L66.7 136.8H46.75A4.75 4.75 0 0 1 46.75 127.3Z" fill="#f4eed7"/>
+  <path d="M93.6 127.3H113.25A4.75 4.75 0 0 1 113.25 136.8H85.65Z" fill="#f4eed7"/>
+  <g fill="#f7a41d" transform="translate(72.5 125.1) scale(0.1)"><polygon points="56,22 62,36 37,44"/><polygon points="56,22 111,22 111,44 37,44 56,32"/><polygon points="116,95 97,117 90,104"/><polygon points="116,95 100,104 97,117 42,117 42,95"/><polygon points="150,0 52,117 3,140 101,22"/></g>
+  </g>
+  <path d="M135.6 49.03L139.2 49.03L139.76 51.29Q140.25 49.98 141.3 49.24Q142.36 48.5 143.67 48.5Q145.05 48.5 146.15 49.29Q147.24 50.08 147.48 51.21Q148.75 48.5 151.66 48.5Q154.41 48.5 155.48 50.43Q156.56 52.38 156.56 58.58L156.56 70.9L151.87 70.9L151.87 56.86Q151.87 54.47 151.5 53.61Q151.13 52.78 150.13 52.78Q149.18 52.78 148.8 53.6Q148.39 54.49 148.39 56.86L148.39 70.9L143.77 70.9L143.77 56.86Q143.77 54.55 143.38 53.61Q143 52.78 142.03 52.78Q141.03 52.78 140.68 53.56Q140.29 54.34 140.29 56.86L140.29 70.9L135.6 70.9L135.6 49.03ZM161.25 66.43L172.77 53.3L161.71 53.3L161.71 49.03L179.2 49.03L179.2 53.5L167.69 66.62L179.2 66.62L179.2 70.9L161.25 70.9L161.25 66.43Z" fill="#f7a41d"/><path d="M190.68 41.74L197.73 41.74L205.6 70.9L199.84 70.9L198.04 63.69L190.33 63.69L188.57 70.9L182.81 70.9L190.68 41.74ZM196.93 58.95L194.2 47.01L191.48 58.95L196.93 58.95ZM210.95 49.03L216.11 49.03L216.68 52.42Q217.52 50.57 219.24 49.53Q220.97 48.5 223.3 48.5Q225.7 48.5 227.75 49.61L227.75 55.06Q225.86 53.34 222.79 53.34Q220.31 53.34 218.77 54.47Q217.22 55.61 216.85 57.74Q216.75 58.24 216.71 58.97Q216.68 59.69 216.68 60.82L216.68 70.9L210.95 70.9L210.95 49.03ZM244.18 71.47Q238.98 71.47 236.1 68.44Q233.22 65.41 233.22 60Q233.22 54.57 236.07 51.52Q238.92 48.46 244 48.46Q247.48 48.46 250.66 50.14L250.66 55.37Q248.12 53.15 244.94 53.15Q242.07 53.15 240.54 54.92Q239.02 56.7 239.02 59.98Q239.02 63.24 240.53 65.01Q242.05 66.78 244.86 66.78Q248.2 66.78 250.66 64.53L250.66 69.79Q247.75 71.47 244.18 71.47Z" fill="#f4eed7"/>
+</svg>

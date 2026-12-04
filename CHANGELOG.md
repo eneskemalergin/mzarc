@@ -6,6 +6,11 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+
+- **Repository:**
+  - Replaces the README logo with mzArc's mark from the data utilities' family: an archive box cinched by an amber strap, a mass spectrum on its front, standing on the family's feet with the Zig Z. The divider becomes the family's chain of XML elements, set after the header and before the haiku. `assets/` also carries the wide header (`alt/`) and the social card. `NOTICE` names every file in `assets/` as adapting the Zig logo (CC BY-SA 4.0).
+
 ## [0.4.1] - 2026-11-23
 
 This maintenance release fixes values that `mzarc dump` and lossy mzML archives could get wrong, makes every command refuse arguments it would otherwise ignore, and moves to zmz 0.1.1 with zipir 0.3.1, which decodes zlib arrays faster with byte-identical output. The format and Dump V1 are unchanged.

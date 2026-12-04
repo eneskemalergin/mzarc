@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-readme-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-readme-light.svg">
-    <img src="assets/logo-readme-light.svg" alt="mzarc" width="180">
+    <img src="assets/logo-readme-light.svg" alt="mzArc" width="180">
   </picture>
 </p>
 
@@ -190,7 +190,7 @@ Concurrency remains outside the current product scope.
 
 ## License and acknowledgements
 
-**mzarc is licensed under the MIT License.** See [LICENSE](LICENSE) for the full terms. [`NOTICE`](NOTICE) carries the notices of the software compiled into the executable: zmz (Apache-2.0), zipir (MIT), and Arm's exp and log tables (MIT). Include `LICENSE` and `NOTICE` with source and binary distributions. The separator in `assets/` adapts the Zig logo; it and the logo files beside it are licensed CC BY-SA 4.0, as `NOTICE` details.
+**mzarc is licensed under the MIT License.** See [LICENSE](LICENSE) for the full terms. [`NOTICE`](NOTICE) carries the notices of the software compiled into the executable: zmz (Apache-2.0), zipir (MIT), and Arm's exp and log tables (MIT). Include `LICENSE` and `NOTICE` with source and binary distributions. The logo and separator in `assets/` adapt the Zig logo and are licensed CC BY-SA 4.0; `NOTICE` has the details.
 
 **mzarc stands on the shoulders of giants.** I am building the codec in Zig, but rewriting an idea does not erase where it came from. The list below records the design references and the logic mzarc uses from each. The full bibliography, external dependencies, and benchmark peers remain in [References](#references).
 
@@ -209,8 +209,4 @@ Concurrency remains outside the current product scope.
   </picture>
 </p>
 
-<p align="center">
-  <em>Ions drift to ground</em><br />
-  <em>Folded into bit-packed frames -</em><br />
-  <em>The machine breathes light.</em>
-</p>
+<p align="center"><sub><em>Ions drift to ground</em><br><em>Folded into bit-packed frames -</em><br><em>The machine breathes light.</em></sub></p>
