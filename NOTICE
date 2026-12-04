@@ -12,7 +12,7 @@ Copyright (c) 2026 eneskemalergin
 
 zmz includes the third-party software below.
 
-== zipir 0.5.0 (MIT License), used for zlib decoding and encoding ==
+== zipir 0.5.0 (MIT License), used for zlib and deflate decoding and encoding, by zmz and by mzarc's exact mzML archives ==
 
 MIT License
 

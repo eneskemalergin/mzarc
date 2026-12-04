@@ -8,6 +8,10 @@
             .url = "https://github.com/eneskemalergin/zmz/releases/download/v0.2.0/zmz-0.2.0-source.tar.gz",
             .hash = "zmz-0.2.0-3Lt17waCJgCDGfzj39535rkGU1RCCLRmojm6XWT663Ke",
         },
+        .zipir = .{
+            .url = "https://github.com/eneskemalergin/zipir/releases/download/v0.5.0/zipir-0.5.0-source.tar.gz",
+            .hash = "zipir-0.5.0-_67xOafuLwDpZ_4RsXCEALtOFwfoSvbatZCXKyGMbOsB",
+        },
         .crc32 = .{ .path = "vendor/crc32" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "test", "tools/smoke_test.sh", "vendor/crc32", "LICENSE", "NOTICE", "README.md", "CHANGELOG.md" },

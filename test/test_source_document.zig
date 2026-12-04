@@ -172,7 +172,7 @@ test "[failure] - [source-document header]: rejects every invalid field" {
         .{ .index = 6, .value = 1 }, // minor version
         .{ .index = 8, .value = 0x13 }, // unknown flag bit
         .{ .index = 8, .value = 0x10 }, // lossy flag with the exact profile
-        .{ .index = 12, .value = 2 }, // codec
+        .{ .index = 12, .value = 3 }, // codec
         .{ .index = 14, .value = 1 }, // profile
         .{ .index = 16, .value = good[16] ^ 1 }, // stream CRC
         .{ .index = 20, .value = 1 }, // reserved
@@ -190,6 +190,19 @@ test "[failure] - [source-document header]: rejects every invalid field" {
     }
 }
 
+test "[failure] - [source-document header]: rejects the block-stream codec in lossy mode" {
+    var bytes: [codec.header_len]u8 = @splat(0);
+    bytes[0..4].* = "MZAR".*;
+    std.mem.writeInt(u16, bytes[4..6], 1, .little);
+    std.mem.writeInt(u32, bytes[8..12], source_document.flag_source_document, .little);
+    std.mem.writeInt(u16, bytes[12..14], 2, .little);
+    std.mem.writeInt(u16, bytes[14..16], 1, .little);
+    try std.testing.expectError(error.UnsupportedCodec, source_document.Header.decode(&bytes));
+    std.mem.writeInt(u32, bytes[8..12], source_document.flag_source_document | codec.flag_lossless, .little);
+    std.mem.writeInt(u16, bytes[14..16], 0, .little);
+    try std.testing.expectEqual(@as(u16, 2), (try source_document.Header.decode(&bytes)).codec);
+}
+
 test "[property] - [source-document exact]: round trips the fixture byte for byte" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -197,6 +210,10 @@ test "[property] - [source-document exact]: round trips the fixture byte for byt
     var b: [256]u8 = undefined;
     const summary = try source_document.encodeExact(std.testing.io, std.testing.allocator, fixture, try pathIn(&tmp, &a, "arc"));
     try std.testing.expectEqual(source_document.Mode.exact, summary.mode);
+    const archive = try tmp.dir.readFileAlloc(std.testing.io, "arc", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(archive);
+    // Exact mode writes the block stream (codec 2).
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, archive[12..14], .little));
     _ = try source_document.decode(std.testing.io, std.testing.allocator, try pathIn(&tmp, &a, "arc"), try pathIn(&tmp, &b, "out"));
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, fixture, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(source);

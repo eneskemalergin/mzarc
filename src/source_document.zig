@@ -1,5 +1,7 @@
 //! Source-document archives: a complete mzML document in a format 1.0 `.mzarc`.
-//! Exact mode stores the source bytes in one zlib stream. Lossy mode stores a record stream:
+//! Exact mode stores the source bytes as a block stream of text model and array chunks
+//! (codec 2, `exact_archive.zig`); its older codec 1, one zlib stream of the source bytes, is
+//! still read. Lossy mode stores a record stream in one zlib stream:
 //! untouched source spans, eligible spectrum arrays as compact codes (profile 1), and
 //! placeholders for `encodedLength`, index offsets, `indexListOffset`, and `fileChecksum`, which
 //! decode rebuilds for the new byte positions. Both decode through one forward pass.
@@ -9,6 +11,7 @@ const mzml = @import("zmz").mzml;
 const crc32 = @import("crc32");
 const quantize = @import("quantize");
 const codec = @import("codec");
+const exact = @import("exact");
 
 const Allocator = std.mem.Allocator;
 const zlib = mzml.zlib;
@@ -18,6 +21,7 @@ const Pipeline = @FieldType(mzml.model.Encoding, "pipeline");
 pub const flag_source_document: u32 = 1 << 4;
 const mzml_namespace = "http://psi.hupo.org/ms/mzml";
 const codec_zlib: u16 = 1;
+const codec_blocks: u16 = 2;
 const profile_exact: u16 = 0;
 const profile_lossy_1: u16 = 1;
 
@@ -54,6 +58,8 @@ pub const Mode = enum { exact, lossy };
 
 pub const Header = struct {
     mode: Mode,
+    /// 1: one zlib stream; 2: the exact mode's block stream.
+    codec: u16 = codec_zlib,
     stream_len: u64,
     stream_crc: u32,
 
@@ -64,7 +70,7 @@ pub const Header = struct {
         std.mem.writeInt(u16, bytes[6..8], codec.version_minor, .little);
         const lossless: u32 = if (self.mode == .exact) codec.flag_lossless else 0;
         std.mem.writeInt(u32, bytes[8..12], flag_source_document | lossless, .little);
-        std.mem.writeInt(u16, bytes[12..14], codec_zlib, .little);
+        std.mem.writeInt(u16, bytes[12..14], self.codec, .little);
         std.mem.writeInt(u16, bytes[14..16], if (self.mode == .exact) profile_exact else profile_lossy_1, .little);
         std.mem.writeInt(u32, bytes[16..20], self.stream_crc, .little);
         std.mem.writeInt(u64, bytes[24..32], self.stream_len, .little);
@@ -78,12 +84,14 @@ pub const Header = struct {
         const flags = std.mem.readInt(u32, bytes[8..12], .little);
         if (flags & ~(flag_source_document | codec.flag_lossless) != 0 or flags & flag_source_document == 0) return error.InvalidFlags;
         const mode: Mode = if (flags & codec.flag_lossless != 0) .exact else .lossy;
-        if (std.mem.readInt(u16, bytes[12..14], .little) != codec_zlib) return error.UnsupportedCodec;
+        const codec_id = std.mem.readInt(u16, bytes[12..14], .little);
+        if (codec_id != codec_zlib and !(mode == .exact and codec_id == codec_blocks)) return error.UnsupportedCodec;
         const profile = std.mem.readInt(u16, bytes[14..16], .little);
         if (profile != if (mode == .exact) profile_exact else profile_lossy_1) return error.UnsupportedProfile;
         if (std.mem.readInt(u32, bytes[20..24], .little) != 0) return error.NonzeroReserved;
         return .{
             .mode = mode,
+            .codec = codec_id,
             .stream_crc = std.mem.readInt(u32, bytes[16..20], .little),
             .stream_len = std.mem.readInt(u64, bytes[24..32], .little),
         };
@@ -185,24 +193,58 @@ pub fn encodeExact(io: std.Io, allocator: Allocator, input_path: []const u8, out
     const input_file = try std.Io.Dir.cwd().openFile(io, input_path, .{});
     defer input_file.close(io);
     var input_buffer: [64 * 1024]u8 = undefined;
-    var input = input_file.reader(io, &input_buffer);
+    var input: HashedSource = .{ .reader = input_file.readerStreaming(io, &input_buffer) };
 
-    var archive: ArchiveWriter = undefined;
-    try archive.open(io, allocator, output_path);
-    defer archive.deinit(io);
-    var source_bytes: u64 = 0;
-    while (true) {
-        const chunk = input.interface.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        try archive.stream.interface.writeAll(chunk);
-        source_bytes += chunk.len;
-        input.interface.toss(chunk.len);
-    }
-    const archive_bytes = try archive.finish(io, .exact);
-    return .{ .mode = .exact, .source_bytes = source_bytes, .archive_bytes = archive_bytes };
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, output_path, .{ .replace = true });
+    defer atomic.deinit(io);
+    var file_buffer: [64 * 1024]u8 = undefined;
+    var output: FileSink = .{ .writer = atomic.file.writer(io, &file_buffer) };
+    try output.writer.interface.writeAll(&@as([codec.header_len]u8, @splat(0)));
+    exact.encode(allocator, input.source(), output.sink()) catch |err| return switch (err) {
+        error.ReadFailed => input.reader.err orelse err,
+        error.WriteFailed => output.writer.err orelse err,
+        else => err,
+    };
+    try output.writer.interface.flush();
+    const header: Header = .{ .mode = .exact, .codec = codec_blocks, .stream_len = input.length, .stream_crc = input.crc.final() };
+    try atomic.file.writePositionalAll(io, &header.encode(), 0);
+    try atomic.replace(io);
+    return .{ .mode = .exact, .source_bytes = input.length, .archive_bytes = output.writer.pos };
 }
+
+/// The encoder's input: reads the source file, counting and CRCing it.
+const HashedSource = struct {
+    reader: std.Io.File.Reader,
+    crc: crc32.Stream = .init(0),
+    length: u64 = 0,
+
+    fn source(self: *HashedSource) exact.Source {
+        return .{ .ctx = self, .read = read };
+    }
+
+    fn read(ctx: *anyopaque, buf: [*]u8, len: usize) callconv(.c) isize {
+        const self: *HashedSource = @ptrCast(@alignCast(ctx));
+        const n = self.reader.interface.readSliceShort(buf[0..@min(len, std.math.maxInt(isize))]) catch return -1;
+        self.crc.update(buf[0..n]);
+        self.length += n;
+        return @intCast(n);
+    }
+};
+
+/// The encoder's output: the archive file after its header.
+const FileSink = struct {
+    writer: std.Io.File.Writer,
+
+    fn sink(self: *FileSink) exact.Sink {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *anyopaque, bytes: [*]const u8, len: usize) callconv(.c) bool {
+        const self: *FileSink = @ptrCast(@alignCast(ctx));
+        self.writer.interface.writeAll(bytes[0..len]) catch return false;
+        return true;
+    }
+};
 
 /// What one parameter group or one binary array declares about its array.
 const Terms = struct {
@@ -914,6 +956,7 @@ pub fn decode(io: std.Io, allocator: Allocator, input_path: []const u8, output_p
 /// record, length, and checksum check runs before this returns, so a caller that publishes `out`
 /// only on success never publishes a damaged document.
 fn restore(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out: *std.Io.Writer) !u64 {
+    if (header.codec == codec_blocks) return restoreBlocks(allocator, input, header, out);
     var output: Output = .{ .writer = out };
     var decompressor = try zlib.Decompressor.init(allocator);
     defer decompressor.deinit();
@@ -938,6 +981,55 @@ fn restore(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out
     if (stream.crc.final() != header.stream_crc) return error.StreamChecksumMismatch;
     return output.position;
 }
+
+/// Restores a block-stream archive, checking the document's length and CRC-32.
+fn restoreBlocks(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out: *std.Io.Writer) !u64 {
+    var source: ArchiveSource = .{ .reader = input };
+    var sink: HashedSink = .{ .writer = out };
+    exact.decode(allocator, source.source(), sink.sink()) catch |err| return switch (err) {
+        error.ReadFailed => input.err orelse err,
+        error.WriteFailed => error.WriteFailed,
+        error.InvalidArchive => error.InvalidRecord,
+        else => err,
+    };
+    if (sink.length != header.stream_len) return error.StreamLengthMismatch;
+    if (sink.crc.final() != header.stream_crc) return error.StreamChecksumMismatch;
+    return sink.length;
+}
+
+/// The decoder's input: the archive after its header.
+const ArchiveSource = struct {
+    reader: *std.Io.File.Reader,
+
+    fn source(self: *ArchiveSource) exact.Source {
+        return .{ .ctx = self, .read = read };
+    }
+
+    fn read(ctx: *anyopaque, buf: [*]u8, len: usize) callconv(.c) isize {
+        const self: *ArchiveSource = @ptrCast(@alignCast(ctx));
+        const n = self.reader.interface.readSliceShort(buf[0..@min(len, std.math.maxInt(isize))]) catch return -1;
+        return @intCast(n);
+    }
+};
+
+/// The decoder's output: the restored document, counted and CRCed on its way out.
+const HashedSink = struct {
+    writer: *std.Io.Writer,
+    crc: crc32.Stream = .init(0),
+    length: u64 = 0,
+
+    fn sink(self: *HashedSink) exact.Sink {
+        return .{ .ctx = self, .write = write };
+    }
+
+    fn write(ctx: *anyopaque, bytes: [*]const u8, len: usize) callconv(.c) bool {
+        const self: *HashedSink = @ptrCast(@alignCast(ctx));
+        self.crc.update(bytes[0..len]);
+        self.length += len;
+        self.writer.writeAll(bytes[0..len]) catch return false;
+        return true;
+    }
+};
 
 fn decodeRecords(allocator: Allocator, stream: *StreamReader, output: *Output) !void {
     var arrays: ArrayDecoder = .{ .allocator = allocator, .encoder = .init(allocator, .fast) };

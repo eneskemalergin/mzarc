@@ -11,7 +11,10 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 - **Dependencies:**
   - Builds on zmz 0.2.0 with zipir 0.5.0 (were 0.1.1 and 0.3.1). Dump V1 output, Dump V1 archives, and every restored document are unchanged. `NOTICE` follows zmz's: zipir's libdeflate notice now covers its Huffman loop, and the libzstd notice is added for zipir's zstd code, which mzarc does not call yet.
 - **mzML archives:**
-  - Exact and lossy mzML archives are compressed with zipir's `even` preset instead of `dense`. Archive bytes change; the restored documents do not.
+  - Exact mzML archives use a new codec (codec 2 in the header): the document streams through in 512 KiB blocks, numbers in the XML go to per-slot columns, canonical Base64 arrays leave the text as bytes and are split into byte planes, delta or decimal streams, repeated arrays become references, and every chunk is coded with the smallest of raw deflate and order-0 or order-1 rANS. On 19 test documents of 3 MB to 606 MB the archives are 1.4% to 31% smaller than `xz -6`'s and smaller than every gzip, zstd, and xz setting tried (up to `zstd -19 --long` and `xz -9e`), and peak memory follows the block size, not the file: 3 to 6 MB to decode and 5 to 15 MB to encode. Archives written by earlier versions still decode. On x86-64, a release build carries a second copy of the codec built for x86-64-v3 (AVX2) and uses it on CPUs that support it; both copies write the same archive bytes, as does the aarch64 build.
+  - Lossy mzML archives are compressed with zipir's `even` preset instead of `dense`. Archive bytes change; the restored documents do not.
+- **Commands:**
+  - `inspect` reports a document archive's codec (`codec:` and `"codec"`).
 - **Repository:**
   - Replaces the README logo with mzArc's mark from the data utilities' family: an archive box cinched by an amber strap, a mass spectrum on its front, standing on the family's feet with the Zig Z. The divider becomes the family's chain of XML elements, set after the header and before the haiku. `assets/` also carries the wide header (`alt/`) and the social card. `NOTICE` names every file in `assets/` as adapting the Zig logo (CC BY-SA 4.0).
 - **Benchmarking:**

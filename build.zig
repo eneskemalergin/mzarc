@@ -87,10 +87,40 @@ pub fn build(b: *std.Build) void {
     // --- CLI ---
 
     const zmz = b.dependency("zmz", .{ .target = target, .optimize = optimize }).module("zmz");
+    // The exact-mode codec. A baseline x86-64 release also links the codec built for
+    // x86-64-v3, which `exact_dispatch.zig` calls on CPUs that support it. zipir is the release
+    // zmz pins, with zmz's kernel options, so both share one instance.
+    const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = @as([]const u8, "dispatch") }).module("zipir");
+    const exact_v3_wanted = b.option(bool, "exact-v3", "Link the x86-64-v3 instance of the exact-mode codec into baseline x86-64 builds (default true)") orelse true;
+    const exact_v3 = exact_v3_wanted and target.result.cpu.arch == .x86_64 and
+        !std.Target.x86.featureSetHasAll(target.result.cpu.features, .{ .avx2, .bmi2, .fma });
+    const exact_options = b.addOptions();
+    exact_options.addOption(bool, "v3_object", exact_v3);
+    const exact_module = b.createModule(.{
+        .root_source_file = b.path("src/exact_dispatch.zig"),
+        .imports = &.{
+            .{ .name = "zipir", .module = zipir },
+            .{ .name = "exact_options", .module = exact_options.createModule() },
+        },
+    });
+    if (exact_v3) {
+        const v3_target = v3Target(b, target);
+        const v3_module = b.createModule(.{
+            .root_source_file = b.path("src/exact_v3.zig"),
+            .target = v3_target,
+            .optimize = optimize,
+            .single_threaded = true,
+            .omit_frame_pointer = false,
+            .imports = &.{.{ .name = "zipir", .module = v3Zipir(b, v3_target, optimize) }},
+        });
+        exact_module.addObject(b.addObject(.{ .name = "mzarc_exact_v3", .root_module = v3_module, .use_llvm = true }));
+    }
+
     const source_document_module = b.createModule(.{
         .root_source_file = b.path("src/source_document.zig"),
         .imports = &.{
             .{ .name = "zmz", .module = zmz },
+            .{ .name = "exact", .module = exact_module },
             .{ .name = "crc32", .module = crc32_module },
             .{ .name = "quantize", .module = quantize_module },
             .{ .name = "codec", .module = codec_module },
@@ -152,6 +182,54 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(test_suite).step);
     }
 
+    // The codec's own tests: on the build target, and as an x86-64-v3 LLVM build when this
+    // machine can run one, so the AVX2 paths are checked in every mode.
+    const exact_tests = b.addTest(.{
+        .name = "exact",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/exact_dispatch.zig"),
+            .target = target,
+            .optimize = optimize,
+            .single_threaded = true,
+            .imports = &.{
+                .{ .name = "zipir", .module = zipir },
+                .{ .name = "exact_options", .module = exact_options.createModule() },
+            },
+        }),
+    });
+    if (exact_v3) exact_tests.root_module.addObject(b.addObject(.{
+        .name = "mzarc_exact_v3_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/exact_v3.zig"),
+            .target = v3Target(b, target),
+            .optimize = optimize,
+            .single_threaded = true,
+            .imports = &.{.{ .name = "zipir", .module = v3Zipir(b, v3Target(b, target), optimize) }},
+        }),
+        .use_llvm = true,
+    }));
+    test_step.dependOn(&b.addRunArtifact(exact_tests).step);
+    if (host.result.cpu.arch == .x86_64 and std.Target.x86.featureSetHasAll(host.result.cpu.features, .{ .avx2, .bmi2, .fma })) {
+        const v3_options = b.addOptions();
+        v3_options.addOption(bool, "v3_object", false);
+        const v3_target = v3Target(b, target);
+        const exact_v3_tests = b.addTest(.{
+            .name = "exact-v3",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/exact_dispatch.zig"),
+                .target = v3_target,
+                .optimize = optimize,
+                .single_threaded = true,
+                .imports = &.{
+                    .{ .name = "zipir", .module = v3Zipir(b, v3_target, optimize) },
+                    .{ .name = "exact_options", .module = v3_options.createModule() },
+                },
+            }),
+            .use_llvm = true,
+        });
+        test_step.dependOn(&b.addRunArtifact(exact_v3_tests).step);
+    }
+
     const fixture_digest_command =
         "actual=$( (command -v sha256sum >/dev/null && sha256sum " ++
         FROZEN_BIN ++ " || shasum -a 256 " ++ FROZEN_BIN ++
@@ -182,4 +260,18 @@ pub fn build(b: *std.Build) void {
     smoke_cmd.step.dependOn(test_step);
     smoke_cmd.step.dependOn(&check_fixture_cmd.step);
     b.step("ci", "Run tests, fixture integrity, and CLI smoke checks").dependOn(&smoke_cmd.step);
+}
+
+/// The target with the x86-64-v3 CPU (and PCLMUL, as zmz's own x86-64-v3 object uses, so the
+/// zipir instance is shared).
+fn v3Target(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
+    var query = target.query;
+    query.cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
+    query.cpu_features_add = std.Target.x86.featureSet(&.{.pclmul});
+    query.cpu_features_sub = .empty;
+    return b.resolveTargetQuery(query);
+}
+
+fn v3Zipir(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = @as([]const u8, "dispatch") }).module("zipir");
 }
