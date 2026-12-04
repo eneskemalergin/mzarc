@@ -859,17 +859,19 @@ pub fn encodeDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8, 
 /// file makes btrfs and ext4 write the new file's data out before the rename returns, which
 /// can cost as much as producing the file, so an existing file is first renamed aside and
 /// removed once the new file is in place; if placing it fails, the old file is moved back. The
-/// destination never holds a partial file. Anything other than a file or a symbolic link at the
-/// destination is left to `replace`, which refuses it as before.
+/// destination never holds a partial file. A symbolic link there is replaced, not followed.
+/// Anything other than a file or a symbolic link is left to `replace`, which refuses it.
 pub fn publish(io: std.Io, atomic: *std.Io.File.Atomic) !void {
+    // The new file always goes in with a plain rename: sshfs, NFS, and other filesystems do not
+    // support the rename that fails when the destination exists.
     const stat = atomic.dir.statFile(io, atomic.dest_sub_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return atomic.link(io),
+        error.FileNotFound => return atomic.replace(io),
         else => return err,
     };
     if (stat.kind != .file and stat.kind != .sym_link) return atomic.replace(io);
     const aside = std.fmt.hex(atomic.file_basename_hex ^ 1);
     try atomic.dir.rename(atomic.dest_sub_path, atomic.dir, &aside, io);
-    atomic.link(io) catch |err| {
+    atomic.replace(io) catch |err| {
         atomic.dir.rename(&aside, atomic.dir, atomic.dest_sub_path, io) catch {};
         return err;
     };

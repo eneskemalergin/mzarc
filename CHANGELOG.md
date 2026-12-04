@@ -19,7 +19,7 @@ This release gives exact mzML archives a new codec: a stream of blocks that spli
   - Lossy mzML archives are compressed with zipir's `even` preset instead of `dense`. Archive bytes change; the restored documents do not.
 - **Commands:**
   - `inspect` reports a document archive's codec (`codec:` and `"codec"`).
-  - A command that writes over an existing file moves the old file aside before putting the new one in place, instead of renaming over it, which made btrfs and ext4 write the whole new file out before the rename returned: decoding a 79 MB document over an earlier output takes a third less time. A failed command still leaves the destination as it was.
+  - A command that writes over an existing file moves the old file aside before putting the new one in place, instead of renaming over it, which made btrfs and ext4 write the whole new file out before the rename returned: decoding a 79 MB document over an earlier output takes a third less time. A failed command still leaves the destination as it was. A command killed between the two steps leaves the old file next to the destination, under a name of 16 hexadecimal digits.
 - **Repository:**
   - Replaces the README logo with mzArc's mark from the data utilities' family: an archive box cinched by an amber strap, a mass spectrum on its front, standing on the family's feet with the Zig Z. The divider becomes the family's chain of XML elements, set after the header and before the haiku. `assets/` also carries the wide header (`alt/`) and the social card. `NOTICE` names every file in `assets/` as adapting the Zig logo (CC BY-SA 4.0).
 - **Benchmarking:**
