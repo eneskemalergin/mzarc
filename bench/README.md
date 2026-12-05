@@ -4,11 +4,11 @@
 
 How mzarc compares with the tools people use to shrink mzML files, on three inputs of different shapes. Every method reads the mzML file and every size and speed is relative to it, so the rows compare directly. Each input's report holds the detail: the parallel runs, timing spread, the steps of the spectra path, and the commands that check an archive.
 
-| Input                                    | Dataset   | Shape                              | mzML (MiB) | Spectra |      Peaks |
-| ---------------------------------------- | --------- | ---------------------------------- | ---------: | ------: | ---------: |
-| [15HCD](results/15HCD/report.md)         | PXD075509 | negative mode, the reference input |      75.55 |   9,001 |  2,668,458 |
-| [KOR2491](results/KOR2491/report.md)     | -         | profile spectra                    |      74.65 |   1,004 | 17,311,478 |
-| [crosslink](results/crosslink/report.md) | PXD070424 | profile, large spectra             |     375.81 |   4,633 | 33,889,014 |
+| Input       | Dataset   | Shape                     | mzML (MiB) | Spectra |      Peaks |
+| ----------- | --------- | ------------------------- | ---------: | ------: | ---------: |
+| [15HCD]     | PXD075509 | negative mode (reference) |      75.55 |   9,001 |  2,668,458 |
+| [KOR2491]   | -         | profile spectra           |      74.65 |   1,004 | 17,311,478 |
+| [crosslink] | PXD070424 | large profile spectra     |     375.81 |   4,633 | 33,889,014 |
 
 ## Size
 
@@ -117,3 +117,7 @@ bench/venv/bin/python -I bench/summary.py
 - mzarc `v0.5.0` at `7eef7ac`; measured 2026-12-04
 - AMD Ryzen 9 3950X 16-Core Processor; Linux 7.3.6-200.fc44.x86_64 x86_64 GNU/Linux
 - `zebrac 0.6.2`; `gzip 1.14`; `zstd 1.6.0`; `xz 5.8.2`; `MScompress 1.0.16`
+
+[15HCD]: results/15HCD/report.md
+[KOR2491]: results/KOR2491/report.md
+[crosslink]: results/crosslink/report.md

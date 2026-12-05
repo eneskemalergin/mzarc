@@ -194,7 +194,7 @@ class Summary:
                "compare directly. Each input's report holds the detail: the parallel runs, timing spread, the "
                "steps of the spectra path, and the commands that check an archive.", ""]
         out += self.table(["Input", "Dataset", "Shape", "mzML (MiB)", "Spectra", "Peaks"], [
-            [f"[{i['label']}](results/{i['label']}/report.md)", i["dataset"], i["shape"],
+            [f"[{i['label']}]", i["dataset"], i["shape"],
              num(fx.mib(int(self.data[i["label"]]["ctx"]["mzml_bytes"]))),
              f"{int(self.data[i['label']]['ctx']['spectra']):,}", f"{int(self.data[i['label']]['ctx']['peaks']):,}"]
             for i in self.inputs], left=3)
@@ -264,7 +264,8 @@ class Summary:
                 f"- mzarc `v{c['mzarc']}` at {', '.join(f'`{x}`' for x in commits)}; measured "
                 f"{dates[0]}{'' if dates[0] == dates[-1] else ' to ' + dates[-1]}",
                 f"- {c['cpu']}; {c['host']}",
-                f"- `{c['zebrac']}`; `{c['gzip']}`; `{c['zstd']}`; `{c['xz']}`; `{c['mscompress']}`"]
+                f"- `{c['zebrac']}`; `{c['gzip']}`; `{c['zstd']}`; `{c['xz']}`; `{c['mscompress']}`", ""]
+        out += [f"[{label}]: results/{label}/report.md" for label in self.labels]
         (self.bench / "README.md").write_text("\n".join(align_tables(out)) + "\n")
 
     def run(self):

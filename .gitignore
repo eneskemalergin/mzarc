@@ -4,7 +4,7 @@ zig-cache/
 .zig-cache/
 .zig-global-cache/
 
-# Package directory that a stray `zig fetch .` would create
+# Dependencies that `zig build` unpacks beside build.zig
 zig-pkg/
 
 # Editor

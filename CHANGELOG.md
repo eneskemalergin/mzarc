@@ -6,7 +6,7 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-04
+## [0.5.0] - 2026-12-05
 
 This release gives exact mzML archives a new codec: a stream of blocks that splits the document's text, numbers, and arrays and codes each with what suits it, in one pass with memory bounded by the block size. On 19 test documents its archives are smaller than every gzip, zstd, and xz setting tried. It also moves to zmz 0.2.0 with zipir 0.5.0, adopts mzArc's logo, and measures every benchmark method from the mzML file. Exact archives written by earlier versions still decode; Dump V1 and its archives are unchanged.
 

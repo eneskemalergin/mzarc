@@ -1,4 +1,4 @@
 label	file	dataset	shape
-15HCD	15HCD_1.mzML	PXD075509	negative mode, the reference input
+15HCD	15HCD_1.mzML	PXD075509	negative mode (reference)
 KOR2491	KOR2491.mzML	-	profile spectra
-crosslink	20080_L8B1_crosslink_1.mzML	PXD070424	profile, large spectra
+crosslink	20080_L8B1_crosslink_1.mzML	PXD070424	large profile spectra

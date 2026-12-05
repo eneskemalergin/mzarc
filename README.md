@@ -16,14 +16,14 @@
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0" /></a>
   <a href="#format-and-validation"><img src="https://img.shields.io/badge/status-research%20prototype-C17D10?style=flat-square" alt="Research prototype" /></a>
-  <a href="CHANGELOG.md#050---2026-12-04"><img src="https://img.shields.io/badge/version-0.5.0-8B5CF6?style=flat-square" alt="Version 0.5.0" /></a>
+  <a href="CHANGELOG.md#050---2026-12-05"><img src="https://img.shields.io/badge/version-0.5.0-8B5CF6?style=flat-square" alt="Version 0.5.0" /></a>
   <a href="https://github.com/eneskemalergin/mzarc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/mzarc/ci.yml?event=pull_request&amp;style=flat-square&amp;logo=github&amp;label=CI" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4B9D6E?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog" /></a>
-  <a href="https://github.com/eneskemalergin/mzarc/blob/main/bench/README.md"><img src="https://img.shields.io/badge/benchmarks-6%20inputs-0066CC?style=flat-square" alt="Benchmarks" /></a>
+  <a href="https://github.com/eneskemalergin/mzarc/blob/main/bench/README.md"><img src="https://img.shields.io/badge/benchmarks-3%20inputs-0066CC?style=flat-square" alt="Benchmarks" /></a>
   <a href="https://github.com/eneskemalergin/mzarc/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues" /></a>
 </p>
 
@@ -172,7 +172,7 @@ Current directions include:
 - Finish supported-host memory and release checks before declaring `.mzarc` use-ready.
 - Broaden correctness, performance, and memory checks across acquisition shapes, file sizes, and supported hosts.
 - Keep improving archive size, throughput, and RSS where measurements show a material cost.
-- Explore DIA-specific coding and native vendor-format readers when representative data and stable interfaces justify them.
+- Explore DIA-specific coding when representative data justifies it.
 
 Concurrency remains outside the current product scope.
 
@@ -183,6 +183,7 @@ Concurrency remains outside the current product scope.
 - Martens, L. et al. [mzML -- a community standard for mass spectrometry data](https://doi.org/10.1074/mcp.R110.000133). _Molecular & Cellular Proteomics_.
 - Bhamber, R. S. et al. (2020). [mzMLb: a future-proof raw mass spectrometry data format based on standards-compliant mzML and optimized for speed and storage requirements](https://doi.org/10.1021/acs.jproteome.0c00192). _Journal of Proteome Research_.
 - Duda, J. (2013). [Asymmetric numeral systems: entropy coding combining speed of Huffman coding with compression rate of arithmetic coding](https://arxiv.org/abs/1311.2540). _arXiv:1311.2540_.
+- Giesen, F. (2014). [Interleaved entropy coders](https://arxiv.org/abs/1402.3392). _arXiv:1402.3392_.
 - Giesen, F. (2014). [rANS notes](https://fgiesen.wordpress.com/2014/02/02/rans-notes/) and the [ryg_rans reference implementation](https://github.com/rygorous/ryg_rans).
 - [ms-numpress](https://github.com/ms-numpress/ms-numpress) and [MScompress](https://github.com/chrisagrams/mscompress), mass-spectrometry compression peers.
 
@@ -201,10 +202,10 @@ Concurrency remains outside the current product scope.
 
 - **[rANS and `ryg_rans`](https://github.com/rygorous/ryg_rans)**
   - **Relationship:** Design reference, not vendored code.
-  - **Credit:** Jarek Duda for asymmetric numeral systems and Fabian Giesen for the byte-aligned reference implementation and notes.
+  - **Credit:** Jarek Duda for asymmetric numeral systems and Fabian Giesen for the byte-aligned reference implementation, interleaved rANS, and notes.
   - **Terms:** [`ryg_rans` is released into the public domain](https://github.com/rygorous/ryg_rans/blob/master/LICENSE).
-  - **Logic used:** The reverse-order encoder, state update, and byte-renormalization model behind order-0 rANS.
-  - **How it is used:** `src/rans.zig` implements a local 32-bit rANS codec with 12-bit frequency precision, its own normalized frequency table and wire layout, and mzarc-specific validation.
+  - **Logic used:** The reverse-order encoder, state update, and byte-renormalization model behind order-0 rANS; for exact mzML archives, interleaved states that share one stream of 16-bit words.
+  - **How it is used:** `src/rans.zig` implements a local 32-bit rANS codec with 12-bit frequency precision, its own normalized frequency table and wire layout, and mzarc-specific validation. `src/exact_rans.zig` and `src/exact_rans_simd.zig` implement the exact mode's order-0 and order-1 coders with 32 and 48 states, in AVX2 loops and in scalar loops that write the same bytes.
 
 <p align="center">
   <picture>
