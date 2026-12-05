@@ -322,8 +322,9 @@ fn contextHash(c: []const u8) u64 {
 }
 
 /// Builds runs, sequence, and columns straight from the document text, one piece at a time,
-/// without holding the XML or a skeleton. Pieces split only at array positions, which no
-/// number spans.
+/// without holding the XML or a skeleton. Pieces split at array positions and before a '<',
+/// which no number spans, and in a long stretch without either at any byte, where a number that
+/// is split becomes two.
 pub const Builder = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
@@ -360,6 +361,9 @@ pub const Builder = struct {
     /// Above these the next block starts over, so the model's memory stays bounded.
     pub const max_run_bytes = 64 << 10;
     pub const max_slots = 4096;
+    /// Column storage kept from block to block. Each column keeps what its largest block took,
+    /// so a document whose template keeps changing would otherwise hold ever more of it.
+    const max_kept_bytes = 4 << 20;
 
     pub fn init(gpa: Allocator) Builder {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -540,7 +544,14 @@ pub const Builder = struct {
     pub fn nextBlock(self: *Builder) void {
         self.planned = false;
         self.seq.clearRetainingCapacity();
-        for (self.cols.items) |*c| c.clearRetainingCapacity();
+        var kept: usize = 0;
+        for ([_][]std.ArrayList(u8){ self.cols.items, self.ints.items }) |lists| for (lists) |*c| {
+            kept += c.capacity;
+            c.clearRetainingCapacity();
+        };
+        if (kept > max_kept_bytes) for ([_][]std.ArrayList(u8){ self.cols.items, self.ints.items }) |lists| {
+            for (lists) |*c| c.clearAndFree(self.gpa);
+        };
         self.fresh = false;
         if (self.run_bytes > max_run_bytes or self.cols.items.len > max_slots) {
             self.ids.clearRetainingCapacity();
@@ -987,6 +998,23 @@ test "[regression] - [exact text model]: an integer slot that meets a non-intege
         try std.testing.expectEqualStrings(doc, out.items);
         b.nextBlock();
     }
+}
+
+test "[regression] - [exact text model]: numbers in ever new places keep bounded column storage" {
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 6 << 20 };
+    defer std.testing.expectEqual(.ok, limited.deinit()) catch @panic("leak");
+    var b = Builder.init(limited.allocator());
+    defer b.deinit();
+    // Each block's numbers follow a text no other block has, so they open a slot of their own.
+    var line: [256]u8 = @splat('7');
+    line[line.len - 1] = '\n';
+    for (0..64) |block| {
+        @memset(line[0..context_len], 'a' + @as(u8, @intCast(block % 26)));
+        line[0] = 'A' + @as(u8, @intCast(block / 26));
+        for (0..512) |_| try b.text(&line);
+        b.nextBlock();
+    }
+    try std.testing.expectEqual(@as(usize, 64), b.cols.items.len);
 }
 
 test "[property] - [exact text model]: a float column with a long escaped value reads back in order" {

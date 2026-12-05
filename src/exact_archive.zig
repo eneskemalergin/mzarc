@@ -1,13 +1,14 @@
 //! The exact mode's block stream: an mzML document as blocks of text model and array chunks,
-//! written and read in one pass with memory bounded by the block size and the largest array.
+//! written and read in one pass with memory bounded by the block size.
 //!
 //! The encoder cuts the document at `<binary>` elements. Each array whose Base64 text is
-//! canonical leaves the text (`exact_arrays.zig`); the rest of the document goes to the text
-//! model (`exact_text.zig`). Once a block holds `block_bytes` of source it is written: one
-//! block record with the document sections, then the block's array chunks in the order the
-//! decoder needs them, so the decoder reads every record exactly when it uses it. The text
-//! dictionary, the column choices, the reference window, and each stream's tables carry over
-//! from block to block; both sides keep them the same.
+//! canonical leaves the text (`exact_arrays.zig`), a long one in pieces of `max_array_bytes`;
+//! the rest of the document goes to the text model (`exact_text.zig`). Once a block holds
+//! `block_bytes` of source it is written, after an array or, where text runs on without one,
+//! before a tag: one block record with the document sections, then the block's array chunks in
+//! the order the decoder needs them, so the decoder reads every record exactly when it uses it.
+//! The text dictionary, the column choices, the reference window, and each stream's tables carry
+//! over from block to block; both sides keep them the same.
 //!
 //! The codec reads and writes through C-callable callbacks (`Source`, `Sink`), so the same code
 //! can run as a separately compiled x86-64-v3 instance (`exact_dispatch.zig`).
@@ -79,10 +80,17 @@ pub const Status = enum(u8) {
 
 /// Source bytes per block.
 pub const block_bytes = 512 << 10;
+/// Text that runs this far past `block_bytes` without an array ends the block at its next '<',
+/// and after as much again at any byte, so a block holds less than 640 KiB of text.
+const text_slack = 64 << 10;
 /// Bytes of recent arrays both sides keep for references.
 const ref_window_bytes = 256 << 10;
-/// Arrays with more decoded bytes stay in the text.
-pub const max_array_bytes = 64 << 20;
+/// Decoded bytes of the largest array: a longer one is written as several, each at an array
+/// position of its own. Whole Base64 groups and values, and whole chunks of every plane.
+pub const max_array_bytes = 3 << 20;
+const max_array_text = max_array_bytes / 3 * 4;
+/// Source bytes held for scanning; an array that needs more grows the window for its next piece.
+const window_bytes = 192 << 10;
 /// The deflate preset of the document sections.
 const section_preset: zipir.Preset = .even;
 
@@ -254,10 +262,34 @@ const BlockEncoder = struct {
         self.source_bytes = 0;
     }
 
-    fn addText(self: *BlockEncoder, t: []const u8) !void {
+    /// Adds document text, ending the block where the text runs on without an array.
+    fn addText(self: *BlockEncoder, w: *std.Io.Writer, t: []const u8) !void {
+        const soft = block_bytes + text_slack;
+        var rest = t;
+        while (self.source_bytes + rest.len > soft) {
+            const hard = soft + text_slack - self.source_bytes;
+            const from = soft -| self.source_bytes;
+            const cut = std.mem.indexOfScalarPos(u8, rest[0..@min(rest.len, hard)], from, '<') orelse
+                if (rest.len >= hard) hard else break;
+            try self.addPiece(rest[0..cut]);
+            try self.write(w);
+            self.reset();
+            rest = rest[cut..];
+        }
+        try self.addPiece(rest);
+    }
+
+    fn addPiece(self: *BlockEncoder, t: []const u8) !void {
         self.declared.feed(t);
         self.source_bytes += t.len;
         try self.model.text(t);
+    }
+
+    /// Writes the block when an array has filled it.
+    fn writeIfFull(self: *BlockEncoder, w: *std.Io.Writer) !void {
+        if (self.source_bytes < block_bytes) return;
+        try self.write(w);
+        self.reset();
     }
 
     /// An array position whose element text stays in the document text.
@@ -266,13 +298,11 @@ const BlockEncoder = struct {
         try self.events.append(self.gpa, .inline_text);
     }
 
-    /// An array element's text at an array position; false when it stays in the text.
+    /// An array element's text, or a piece of it, at an array position; false when it stays in
+    /// the text.
     fn array(self: *BlockEncoder, t: []const u8) !bool {
         const gpa = self.gpa;
-        if (t.len / 4 * 3 > max_array_bytes) {
-            try self.inlineArray();
-            return false;
-        }
+        std.debug.assert(t.len <= max_array_text);
         // Large compressed arrays go to the generic stream as they decode, with no copy beside.
         if (self.declared.width() == .compressed and t.len / 4 * 3 > arrays.RefWindow.max_bytes) {
             const st = &self.streams[0];
@@ -433,55 +463,63 @@ fn encodeStream(gpa: Allocator, source: Source, sink: Sink) !void {
     const w = &sink_writer.interface;
     var be = try BlockEncoder.init(gpa);
     defer be.deinit();
-    // The read window holds unconsumed input; it grows only to fit one element.
+    // The read window holds unconsumed input. Text only passes through it; it grows to hold the
+    // next piece of an array.
     var win: std.ArrayList(u8) = .empty;
     defer win.deinit(gpa);
-    try win.ensureTotalCapacity(gpa, 128 << 10);
+    try win.ensureTotalCapacityPrecise(gpa, window_bytes);
     var start: usize = 0;
     var eof = false;
+    // Whether `start` stands in the text of an open `<binary>` element.
+    var in_array = false;
     while (true) {
         const view = win.items[start..];
-        if (text.find(view, 0, open_tag)) |at| {
-            const text_start = at + open_tag.len;
-            if (std.mem.indexOfScalarPos(u8, view, text_start, '<')) |end| {
-                try be.addText(view[0..text_start]);
-                const is_close = view.len - end >= close_tag.len and std.mem.eql(u8, view[end..][0..close_tag.len], close_tag);
-                if (is_close and try be.array(view[text_start..end])) {
-                    start += end;
-                } else {
-                    if (!is_close) try be.inlineArray();
-                    start += text_start;
-                }
-                if (be.source_bytes >= block_bytes) {
-                    try be.write(w);
-                    be.reset();
-                }
+        if (in_array) {
+            const end = std.mem.indexOfScalar(u8, view, '<') orelse view.len;
+            if (end > max_array_text) {
+                in_array = try be.array(view[0..max_array_text]);
+                if (in_array) start += max_array_text;
+                try be.writeIfFull(w);
                 continue;
             }
-            if (eof) {
-                // An unterminated element at the end is text.
-                try be.addText(view);
-                start = win.items.len;
+            if (eof or view.len - end >= close_tag.len) {
+                if (std.mem.startsWith(u8, view[end..], close_tag)) {
+                    if (try be.array(view[0..end])) start += end;
+                } else if (end < view.len) {
+                    // Another tag inside the element. One the source ends in is only text.
+                    try be.inlineArray();
+                }
+                in_array = false;
+                try be.writeIfFull(w);
+                continue;
             }
+        } else if (text.find(view, 0, open_tag)) |at| {
+            const text_start = at + open_tag.len;
+            try be.addText(w, view[0..text_start]);
+            start += text_start;
+            in_array = true;
+            continue;
         } else if (eof) {
-            try be.addText(view);
-            start = win.items.len;
+            try be.addText(w, view);
+            break;
         } else {
-            // Hand on everything before the last '<' that cannot start a cut-off "<binary>".
+            // Hand on everything before the last '<' that cannot start a cut-off "<binary>". A long
+            // stretch without one goes on whole but for the last bytes, which could.
             const safe = view.len -| (open_tag.len - 1);
-            if (std.mem.lastIndexOfScalar(u8, view[0..safe], '<')) |cut| if (cut > 0) {
-                try be.addText(view[0..cut]);
-                start += cut;
-            };
+            var cut = std.mem.lastIndexOfScalar(u8, view[0..safe], '<') orelse 0;
+            if (cut == 0 and view.len >= window_bytes / 2) cut = safe;
+            try be.addText(w, view[0..cut]);
+            start += cut;
+            if (win.items.len - start >= window_bytes / 2) continue;
         }
-        if (eof) break;
-        // Refill: drop what is consumed, read more, growing only if nothing was consumable.
+        // Refill: drop what is consumed, then read.
         const rest = win.items.len - start;
         @memmove(win.items[0..rest], win.items[start..]);
         win.shrinkRetainingCapacity(rest);
         start = 0;
-        if (win.capacity - win.items.len < 64 * 1024) try win.ensureTotalCapacity(gpa, win.capacity * 2);
-        const room = win.allocatedSlice()[win.items.len..];
+        if (win.capacity - rest < window_bytes / 2)
+            try win.ensureTotalCapacityPrecise(gpa, @min(2 * win.capacity, max_array_text + window_bytes));
+        const room = win.allocatedSlice()[rest..];
         const got = source.read(source.ctx, room.ptr, room.len);
         if (got < 0) return error.ReadFailed;
         win.items.len += @intCast(got);
@@ -918,6 +956,89 @@ test "[property] - [exact block stream]: documents round trip across blocks and 
     try roundTrip(gpa, "", 1 << 30);
     try roundTrip(gpa, "<binary>", 1 << 30);
     try roundTrip(gpa, "<binary>AAAA</binary", 1 << 30);
+}
+
+/// Blocks of an archive whose document has no arrays: block records up to the end record.
+fn countTextBlocks(archive: []const u8) !usize {
+    var at: usize = 0;
+    var blocks: usize = 0;
+    while (archive[at] == block_record) : (blocks += 1) {
+        at += 21 + std.mem.readInt(u32, archive[at + 17 ..][0..4], .little);
+    }
+    try std.testing.expectEqual(archive.len - 1, at);
+    return blocks;
+}
+
+test "[regression] - [exact block stream]: text without arrays codes in bounded memory" {
+    const gpa = std.testing.allocator;
+    const doc = try gpa.alloc(u8, 3 << 20);
+    defer gpa.free(doc);
+    for ([_][]const u8{ "<offset idRef=\"scan=123\">4567</offset>\n", "no tag in 0.125 of this text " }) |line| {
+        for (doc, 0..) |*c, i| c.* = line[i % line.len];
+        var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 6 << 20 };
+        defer std.testing.expectEqual(.ok, limited.deinit()) catch @panic("leak");
+
+        var src: TestSource = .{ .bytes = doc, .step = 1 << 30 };
+        var archive: TestSink = .{ .gpa = gpa };
+        defer archive.list.deinit(gpa);
+        try encode(limited.allocator(), src.source(), archive.sink());
+        try std.testing.expect(try countTextBlocks(archive.list.items) >= doc.len / (640 << 10));
+
+        var asrc: TestSource = .{ .bytes = archive.list.items, .step = 1 << 30 };
+        var out: TestSink = .{ .gpa = gpa };
+        defer out.list.deinit(gpa);
+        try decode(limited.allocator(), asrc.source(), out.sink());
+        try std.testing.expectEqualSlices(u8, doc, out.list.items);
+    }
+}
+
+test "[property] - [exact block stream]: arrays of one and of several pieces code in bounded memory" {
+    const gpa = std.testing.allocator;
+    const head = "<binaryDataArray><cvParam accession=\"MS:1000523\"/><cvParam accession=\"MS:1000576\"/><binary>";
+    const tail = "</binary></binaryDataArray>\n";
+    const piece = 3 << 20;
+    const raw = try gpa.alloc(u8, 2 * piece + 8);
+    defer gpa.free(raw);
+    for (0..raw.len / 8) |i| std.mem.writeInt(u64, raw[i * 8 ..][0..8], @bitCast(400.0 + @as(f64, @floatFromInt(i % 9973)) * 0.0137), .little);
+    for ([_]usize{ piece, 2 * piece + 8 }) |n| {
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(gpa);
+        try doc.appendSlice(gpa, head);
+        const b64 = try doc.addManyAsSlice(gpa, std.base64.standard.Encoder.calcSize(n));
+        _ = std.base64.standard.Encoder.encode(b64, raw[0..n]);
+        try doc.appendSlice(gpa, tail);
+        var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 32 << 20 };
+        defer std.testing.expectEqual(.ok, limited.deinit()) catch @panic("leak");
+
+        var src: TestSource = .{ .bytes = doc.items, .step = 1 << 30 };
+        var archive: TestSink = .{ .gpa = gpa };
+        defer archive.list.deinit(gpa);
+        try encode(limited.allocator(), src.source(), archive.sink());
+        // Well under the array's bytes: every piece was coded as values, none left in the text.
+        try std.testing.expect(archive.list.items.len * 2 < n);
+
+        var asrc: TestSource = .{ .bytes = archive.list.items, .step = 1 << 30 };
+        var out: TestSink = .{ .gpa = gpa };
+        defer out.list.deinit(gpa);
+        try decode(limited.allocator(), asrc.source(), out.sink());
+        try std.testing.expectEqualSlices(u8, doc.items, out.list.items);
+    }
+}
+
+test "[property] - [exact block stream]: the archive does not depend on how the source is read" {
+    const gpa = std.testing.allocator;
+    const doc = try testDocument(gpa, 40);
+    defer gpa.free(doc);
+    var first: TestSink = .{ .gpa = gpa };
+    defer first.list.deinit(gpa);
+    for ([_]usize{ 1 << 30, 4093, 7 }) |step| {
+        var src: TestSource = .{ .bytes = doc, .step = step };
+        var archive: TestSink = .{ .gpa = gpa };
+        defer archive.list.deinit(gpa);
+        try encode(gpa, src.source(), archive.sink());
+        if (first.list.items.len == 0) try first.list.appendSlice(gpa, archive.list.items);
+        try std.testing.expectEqualSlices(u8, first.list.items, archive.list.items);
+    }
 }
 
 test "[fuzz] - [exact block stream]: damaged and truncated archives fail without reaching past their data" {
