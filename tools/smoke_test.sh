@@ -283,6 +283,19 @@ check_mzml_archives() {
     expect_rejection 'mzML archive inspect rejects a truncated archive' '' 'TruncatedInput' \
         "$mzarc" inspect "$scratch/cut-doc.mzarc"
 
+    # A lossy encode names the array it cannot decode, in the words `dump` uses.
+    sed 's/scan=11" defaultArrayLength="3"/scan=11" defaultArrayLength="4"/' "$mzml_fixture" >"$scratch/bad-length.mzML"
+    local place='spectrum_ordinal=0; array_position=0; expected=32; actual=24; unit=bytes'
+    expect_rejection 'mzML dump names an array of the wrong length' '' "$place" \
+        "$mzarc" dump "$scratch/bad-length.mzML" -o "$scratch/rejected.bin"
+    expect_rejection 'mzML lossy encode names an array of the wrong length' '' "$place" \
+        "$mzarc" encode "$scratch/bad-length.mzML" -o "$scratch/rejected.mzarc" --lossy
+    # A spectrum inside the array does not change where the array is.
+    sed 's|<binary>|<spectrum id="inner"><binary>|; s|</binary>|</binary></spectrum>|' \
+        "$scratch/bad-length.mzML" >"$scratch/nested.mzML"
+    expect_rejection 'mzML lossy encode names an array that holds a spectrum' '' "$place" \
+        "$mzarc" encode "$scratch/nested.mzML" -o "$scratch/rejected.mzarc" --lossy
+
     if "$mzarc" encode "$mzml_fixture" -o "$scratch/rejected.mzarc" --intensity-quant 4096 >/dev/null 2>&1; then
         echo "FAIL mzML encode accepted a Dump V1 option" >&2
         return 1

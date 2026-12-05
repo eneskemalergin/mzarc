@@ -587,12 +587,16 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
     // An mzML document is an `mzML` element, alone or first in an `indexedmzML`.
     var root: enum { none, index_wrapper, mzml } = .none;
     var in_spectrum = false;
+    // Spectra so far, and arrays so far in the open spectrum or chromatogram.
+    var spectra: usize = 0;
+    var arrays: usize = 0;
     var default_length: ?usize = null;
     var group_id: ?[]u8 = null;
     defer if (group_id) |id| allocator.free(id);
     var group_terms: Terms = .{};
+    // The open array: the spectrum it belongs to, null in a chromatogram, and its position there.
     // `fixed` marks an array that must stay raw whatever its terms say.
-    var array: ?struct { terms: Terms, length: ?usize, encoded_length: ?Span, fixed: bool } = null;
+    var array: ?struct { spectrum: ?usize, position: usize, terms: Terms, length: ?usize, encoded_length: ?Span, fixed: bool } = null;
     var element: enum { none, offset, index_list_offset, file_checksum } = .none;
 
     while (try events.next()) |event| switch (event.data) {
@@ -617,6 +621,8 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                 if (encoder.positions.items.len == max_positions) return error.TooManyRecords;
                 try encoder.positions.append(allocator, span.start);
                 in_spectrum = std.mem.eql(u8, local, "spectrum");
+                if (in_spectrum) spectra += 1;
+                arrays = 0;
                 default_length = null;
                 if (start.attribute(null, "defaultArrayLength")) |a| default_length = std.fmt.parseInt(usize, a.value, 10) catch null;
             } else if (std.mem.eql(u8, local, "referenceableParamGroup")) {
@@ -646,7 +652,15 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                         } else fixed = true;
                     } else fixed = true;
                 }
-                array = .{ .terms = .{}, .length = length, .encoded_length = encoded_length, .fixed = fixed };
+                array = .{
+                    .spectrum = if (in_spectrum) spectra - 1 else null,
+                    .position = arrays,
+                    .terms = .{},
+                    .length = length,
+                    .encoded_length = encoded_length,
+                    .fixed = fixed,
+                };
+                arrays += 1;
             } else if (std.mem.eql(u8, local, "cvParam")) {
                 const accession = (start.attribute(null, "accession") orelse continue).value;
                 if (array) |*a| a.terms.add(accession) else if (group_id != null) group_terms.add(accession);
@@ -659,12 +673,23 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                 const a = array orelse return error.UnexpectedElement;
                 if (start.empty_element_syntax) continue;
                 var text: TextSource = .{ .events = &events };
-                const kind = (if (a.fixed) null else eligible(in_spectrum, a.terms, a.length)) orelse {
+                const kind = (if (a.fixed) null else eligible(a.spectrum != null, a.terms, a.length)) orelse {
                     try text.skip();
                     encoder.summary.arrays_kept += 1;
                     continue;
                 };
-                const values = try decoded.decodeArrayText(.{ .primitive = a.terms.primitive.?, .pipeline = a.terms.pipeline.? }, a.length.?, &text);
+                const encoding: mzml.model.Encoding = .{ .primitive = a.terms.primitive.?, .pipeline = a.terms.pipeline.? };
+                const values = decoded.decodeArrayText(encoding, a.length.?, &text) catch |err| {
+                    // Only spectrum arrays are decoded. A failure of the XML has its own report.
+                    if (events.diagnostic() == null) if (decoded.diagnostic()) |found| {
+                        var report = found;
+                        report.location = .{ .input_event = event.span.start };
+                        report.record = .{ .kind = .spectrum, .ordinal = a.spectrum.? };
+                        report.array_position = a.position;
+                        std.debug.print("{s}: {f}\n", .{ input_path, report });
+                    };
+                    return err;
+                };
                 const text_span = text.span orelse {
                     encoder.summary.arrays_kept += 1;
                     continue;
