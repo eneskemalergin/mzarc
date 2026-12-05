@@ -611,6 +611,27 @@ test "[failure] - [source-document lossy]: rejects mzML drafts before 1.0" {
     try std.testing.expectError(error.UnsupportedVersion, source_document.encodeLossy(std.testing.io, std.testing.allocator, try pathIn(&tmp, &a, "in"), try pathIn(&tmp, &b, "arc")));
 }
 
+test "[failure] - [source-document lossy]: rejects a document that is not mzML" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    const mzml = "<mzML xmlns=\"http://psi.hupo.org/ms/mzml\" version=\"1.1.0\"></mzML>";
+    const cases = [_]struct { source: []const u8, accepted: bool }{
+        .{ .source = mzml, .accepted = true },
+        .{ .source = "<indexedmzML xmlns=\"http://psi.hupo.org/ms/mzml\">" ++ mzml ++ "</indexedmzML>", .accepted = true },
+        .{ .source = "<notes><spectrum id=\"a\"/></notes>", .accepted = false },
+        .{ .source = "<notes>" ++ mzml ++ "</notes>", .accepted = false },
+        .{ .source = "<indexedmzML xmlns=\"http://psi.hupo.org/ms/mzml\"><notes/>" ++ mzml ++ "</indexedmzML>", .accepted = false },
+        .{ .source = "<indexedmzML xmlns=\"http://psi.hupo.org/ms/mzml\"></indexedmzML>", .accepted = false },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in", .data = case.source });
+        const got = source_document.encodeLossy(std.testing.io, std.testing.allocator, try pathIn(&tmp, &a, "in"), try pathIn(&tmp, &b, "arc"));
+        if (case.accepted) _ = try got else try std.testing.expectError(error.NotMzml, got);
+    }
+}
+
 /// One m/z record stream: the array record alone, between two raw spans, with the given layout byte.
 fn mzRecordStream(allocator: std.mem.Allocator, stream: *std.ArrayList(u8), layout: u8, codes: []const u64) !void {
     try stream.append(allocator, 1);

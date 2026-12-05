@@ -32,6 +32,7 @@ This release gives exact mzML archives a new codec: a stream of blocks that spli
 
 - **Lossy mzML archives:**
   - Keep an array exact when a CDATA section holds its whole Base64 text; the restored document used to lose the section's closing `]]>`.
+  - `encode --lossy` refuses a file whose document is not mzML (`NotMzml`). It used to archive any well-formed XML file. Exact archives still store any file.
 
 ## [0.4.1] - 2026-11-23
 

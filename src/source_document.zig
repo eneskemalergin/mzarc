@@ -584,6 +584,8 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
     defer decoded.deinit();
 
     var tag_buffer: [64 * 1024]u8 = undefined;
+    // An mzML document is an `mzML` element, alone or first in an `indexedmzML`.
+    var root: enum { none, index_wrapper, mzml } = .none;
     var in_spectrum = false;
     var default_length: ?usize = null;
     var group_id: ?[]u8 = null;
@@ -605,6 +607,10 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
                 if (start.attribute(null, "version")) |version| {
                     if (std.mem.startsWith(u8, version.value, "0.")) return error.UnsupportedVersion;
                 }
+                root = .mzml;
+            } else if (root != .mzml) {
+                if (root != .none or !std.mem.eql(u8, local, "indexedmzML")) return error.NotMzml;
+                root = .index_wrapper;
             } else if (std.mem.eql(u8, local, "spectrum") or std.mem.eql(u8, local, "chromatogram")) {
                 try encoder.rawTo(span.start);
                 try encoder.tag(.mark);
@@ -745,6 +751,7 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
             },
         },
     };
+    if (root != .mzml) return error.NotMzml;
     try encoder.rawTo(source_len);
     try encoder.tag(.end);
     var summary = encoder.summary;
