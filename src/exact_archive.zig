@@ -42,7 +42,7 @@ pub const Error = error{
     WriteFailed,
     /// The archive breaks the block stream's rules or is truncated.
     InvalidArchive,
-    /// A section of one block passes 4 GiB.
+    /// A block passes the format's limits.
     DocumentTooLarge,
 };
 
@@ -89,6 +89,9 @@ const ref_window_bytes = 256 << 10;
 /// position of its own. Whole Base64 groups and values, and whole chunks of every plane.
 pub const max_array_bytes = 3 << 20;
 const max_array_text = max_array_bytes / 3 * 4;
+/// Largest sum of a block's four section lengths, and largest deflate stream of them. A block has
+/// less than 640 KiB of text, and its sections take a few bytes for each byte of it at most.
+const max_section_bytes = 8 << 20;
 /// Source bytes held for scanning; an array that needs more grows the window for its next piece.
 const window_bytes = 192 << 10;
 /// The deflate preset of the document sections.
@@ -398,9 +401,9 @@ const BlockEncoder = struct {
         var marks: std.ArrayList(u8) = .empty;
         defer marks.deinit(gpa);
         for (self.events.items) |e| switch (e) {
-            .inline_text => try arrays.putVarint(&marks, gpa, 0),
-            .ref => |d| try arrays.putVarint(&marks, gpa, (d << 1) | 1),
-            .new => |n| try arrays.putVarint(&marks, gpa, (@as(u64, n.len) << 9) | (@as(u64, n.scale) << 5) | (@as(u64, @intFromEnum(n.kind)) << 1)),
+            .inline_text => try text.putVarint(&marks, gpa, 0),
+            .ref => |d| try text.putVarint(&marks, gpa, (d << 1) | 1),
+            .new => |n| try text.putVarint(&marks, gpa, (@as(u64, n.len) << 9) | (@as(u64, n.scale) << 5) | (@as(u64, @intFromEnum(n.kind)) << 1)),
         };
         var runs: std.ArrayList(u8) = .empty;
         defer runs.deinit(gpa);
@@ -410,9 +413,13 @@ const BlockEncoder = struct {
         for (0..n_streams) |k| try self.emit(k, self.streams[k].items);
         const parts = [_][]const u8{ runs.items, self.model.seq.items, marks.items, columns.items };
         const sections = try self.ce.deflateParts(&parts, section_preset);
+        var total: usize = 0;
+        for (parts) |part| total += part.len;
+        if (total > max_section_bytes or sections.len > max_section_bytes or self.model.order.items.len > text.max_runs)
+            return error.DocumentTooLarge;
         try w.writeByte(block_record);
-        for (parts) |part| try w.writeInt(u32, std.math.cast(u32, part.len) orelse return error.DocumentTooLarge, .little);
-        try w.writeInt(u32, std.math.cast(u32, sections.len) orelse return error.DocumentTooLarge, .little);
+        for (parts) |part| try w.writeInt(u32, @intCast(part.len), .little);
+        try w.writeInt(u32, @intCast(sections.len), .little);
         try w.writeAll(sections);
         try self.writeRecordsInDecodeOrder(w);
     }
@@ -729,7 +736,7 @@ const ArrayState = struct {
 
     /// Writes the array the next mark names (nothing for an inline mark).
     fn emit(self: *ArrayState, w: *std.Io.Writer) !void {
-        const m = try arrays.getVarint(self.marks, &self.mp);
+        const m = try text.getVarint(self.marks, &self.mp);
         if (m == 0) return;
         if (m & 1 == 1) return writeBase64(w, self.window.get(m >> 1) orelse return error.InvalidArchive);
         const kind = std.enums.fromInt(arrays.Kind, @as(u3, @truncate(m >> 1))) orelse return error.InvalidArchive;
@@ -846,6 +853,7 @@ fn decodeStream(gpa: Allocator, source: Source, sink: Sink) !void {
         const z_len = try r.takeInt(u32, .little);
         var total: u64 = 0;
         for (lens) |x| total += x;
+        if (total > max_section_bytes or z_len > max_section_bytes) return error.InvalidArchive;
         // Deflate expands at most 1032 to 1, so longer sections cannot come from `z_len` bytes.
         if (total == 0 or total > 1032 * @as(u64, z_len) + 64) return error.InvalidArchive;
         try sections_z.resize(gpa, z_len);
@@ -1039,6 +1047,113 @@ test "[property] - [exact block stream]: the archive does not depend on how the 
         if (first.list.items.len == 0) try first.list.appendSlice(gpa, archive.list.items);
         try std.testing.expectEqualSlices(u8, first.list.items, archive.list.items);
     }
+}
+
+/// Appends a block record holding these sections.
+fn appendBlock(gpa: Allocator, archive: *std.ArrayList(u8), sections: [4][]const u8) !void {
+    var ce: arrays.ChunkEncoder = try .init(gpa);
+    defer ce.deinit();
+    const z = try ce.deflateParts(&sections, .fast);
+    try archive.append(gpa, block_record);
+    for ([_]usize{ sections[0].len, sections[1].len, sections[2].len, sections[3].len, z.len }) |n| {
+        try archive.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(n))));
+    }
+    try archive.appendSlice(gpa, z);
+}
+
+/// A runs section: `fresh`, then `count` runs of `len` spaces.
+fn runsSection(gpa: Allocator, fresh: u8, count: usize, len: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, fresh);
+    try text.putVarint(&out, gpa, count);
+    for (0..count) |_| {
+        try text.putVarint(&out, gpa, len);
+        try out.appendNTimes(gpa, ' ', len);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Decodes the blocks followed by the end record with little memory: a reader that allocates
+/// for a limit it should refuse fails with `OutOfMemory` instead.
+fn decodeCrafted(gpa: Allocator, blocks: []const u8) !usize {
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 12 << 20 };
+    defer std.testing.expectEqual(.ok, limited.deinit()) catch @panic("leak");
+    const archive = try std.mem.concat(gpa, u8, &.{ blocks, &.{end_record} });
+    defer gpa.free(archive);
+    var src: TestSource = .{ .bytes = archive, .step = 1 << 30 };
+    var out: TestSink = .{ .gpa = gpa };
+    defer out.list.deinit(gpa);
+    try decode(limited.allocator(), src.source(), out.sink());
+    return out.list.items.len;
+}
+
+test "[failure] - [exact block stream]: refuses a block or dictionary past the format's limits" {
+    const gpa = std.testing.allocator;
+    const stop = [_]u8{ 0, 0 };
+    var archive: std.ArrayList(u8) = .empty;
+    defer archive.deinit(gpa);
+
+    // The dictionary: runs in one block, and run text that a later block may still add to.
+    for ([_]usize{ text.max_runs, text.max_runs + 1 }) |count| {
+        archive.clearRetainingCapacity();
+        const runs = try runsSection(gpa, 1, count, 0);
+        defer gpa.free(runs);
+        try appendBlock(gpa, &archive, .{ runs, &stop, "", &.{0} });
+        const got = decodeCrafted(gpa, archive.items);
+        if (count <= text.max_runs) try std.testing.expectEqual(@as(usize, 0), try got) else try std.testing.expectError(error.InvalidArchive, got);
+    }
+    for ([_]usize{ text.max_run_bytes, text.max_run_bytes + 1 }) |len| {
+        archive.clearRetainingCapacity();
+        const runs = try runsSection(gpa, 1, 1, len);
+        defer gpa.free(runs);
+        try appendBlock(gpa, &archive, .{ runs, &stop, "", &.{0} });
+        try appendBlock(gpa, &archive, .{ &.{ 0, 0 }, &stop, "", &.{0} });
+        const got = decodeCrafted(gpa, archive.items);
+        if (len <= text.max_run_bytes) try std.testing.expectEqual(2 * len, try got) else try std.testing.expectError(error.InvalidArchive, got);
+    }
+
+    // Column slots, each holding the one value 0 that the sequence takes.
+    for ([_]usize{ text.max_slots, text.max_slots + 1 }) |count| {
+        archive.clearRetainingCapacity();
+        var seq: std.ArrayList(u8) = .empty;
+        defer seq.deinit(gpa);
+        var columns: std.ArrayList(u8) = .empty;
+        defer columns.deinit(gpa);
+        try text.putVarint(&columns, gpa, count);
+        try columns.appendNTimes(gpa, 1, 2 * count);
+        try columns.appendNTimes(gpa, 0, count);
+        for (0..count) |slot| {
+            try seq.append(gpa, 0);
+            try text.putVarint(&seq, gpa, 2 + slot);
+        }
+        try seq.appendSlice(gpa, &stop);
+        try appendBlock(gpa, &archive, .{ &.{ 1, 1, 0 }, seq.items, "", columns.items });
+        const got = decodeCrafted(gpa, archive.items);
+        if (count <= text.max_slots) try std.testing.expectEqual(count, try got) else try std.testing.expectError(error.InvalidArchive, got);
+    }
+
+    // Section lengths and an array length, refused as declared.
+    for ([_][5]u32{ .{ max_section_bytes, 2, 0, 1, 64 << 10 }, .{ 3, 2, 0, 1, max_section_bytes + 1 } }) |lens| {
+        archive.clearRetainingCapacity();
+        try archive.append(gpa, block_record);
+        for (lens) |n| try archive.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, n)));
+        try archive.appendNTimes(gpa, 0, 64 << 10);
+        try std.testing.expectError(error.InvalidArchive, decodeCrafted(gpa, archive.items));
+    }
+    for ([_]u64{ max_array_bytes + 8, 64 << 20 }) |len| {
+        archive.clearRetainingCapacity();
+        var marks: std.ArrayList(u8) = .empty;
+        defer marks.deinit(gpa);
+        try text.putVarint(&marks, gpa, len << 9);
+        try appendBlock(gpa, &archive, .{ &.{ 1, 1, 0 }, &.{ 0, 1, 0, 0 }, marks.items, &.{0} });
+        try std.testing.expectError(error.InvalidArchive, decodeCrafted(gpa, archive.items));
+    }
+
+    // The first block has no dictionary to add to.
+    archive.clearRetainingCapacity();
+    try appendBlock(gpa, &archive, .{ &.{ 0, 1, 0 }, &stop, "", &.{0} });
+    try std.testing.expectError(error.InvalidArchive, decodeCrafted(gpa, archive.items));
 }
 
 test "[fuzz] - [exact block stream]: damaged and truncated archives fail without reaching past their data" {

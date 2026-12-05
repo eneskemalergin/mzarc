@@ -756,9 +756,11 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
 // ---------------------------------------------------------------------------------------------
 // Decode
 
-/// Reads the decompressed stream with a CRC over everything read.
+/// Reads the decompressed stream with a CRC over everything read. A stream that runs past the
+/// length the header declares fails there.
 const StreamReader = struct {
     decompressor: *zlib.Decompressor,
+    limit: u64,
     window: [64 * 1024]u8 = undefined,
     pending: []const u8 = &.{},
     crc: crc32.Stream = .init(0),
@@ -774,6 +776,7 @@ const StreamReader = struct {
     fn take(self: *StreamReader, len: usize) ![]const u8 {
         try self.fill();
         const n = @min(len, self.pending.len);
+        if (n > self.limit - self.length) return error.StreamLengthMismatch;
         const bytes = self.pending[0..n];
         self.pending = self.pending[n..];
         self.crc.update(bytes);
@@ -962,7 +965,7 @@ fn restore(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out
     var decompressor = try zlib.Decompressor.init(allocator);
     defer decompressor.deinit();
     decompressor.startReader(&input.interface);
-    var stream: StreamReader = .{ .decompressor = &decompressor };
+    var stream: StreamReader = .{ .decompressor = &decompressor, .limit = header.stream_len };
 
     switch (header.mode) {
         .exact => while (true) {
@@ -986,10 +989,10 @@ fn restore(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out
 /// Restores a block-stream archive, checking the payload's CRC-32 and the document's length.
 fn restoreBlocks(allocator: Allocator, input: *std.Io.File.Reader, header: Header, out: *std.Io.Writer) !u64 {
     var source: PayloadSource = .{ .reader = input };
-    var sink: CountedSink = .{ .writer = out };
+    var sink: CountedSink = .{ .writer = out, .limit = header.stream_len };
     exact.decode(allocator, source.source(), sink.sink()) catch |err| return switch (err) {
         error.ReadFailed => input.err orelse err,
-        error.WriteFailed => error.WriteFailed,
+        error.WriteFailed => if (sink.too_long) error.StreamLengthMismatch else error.WriteFailed,
         error.InvalidArchive => error.InvalidRecord,
         else => err,
     };
@@ -1016,10 +1019,13 @@ const PayloadSource = struct {
     }
 };
 
-/// The decoder's output: the restored document, counted on its way out.
+/// The decoder's output: the restored document, counted on its way out and stopped before it
+/// passes the length the header declares.
 const CountedSink = struct {
     writer: *std.Io.Writer,
+    limit: u64,
     length: u64 = 0,
+    too_long: bool = false,
 
     fn sink(self: *CountedSink) exact.Sink {
         return .{ .ctx = self, .write = write };
@@ -1027,6 +1033,10 @@ const CountedSink = struct {
 
     fn write(ctx: *anyopaque, bytes: [*]const u8, len: usize) callconv(.c) bool {
         const self: *CountedSink = @ptrCast(@alignCast(ctx));
+        if (len > self.limit - self.length) {
+            self.too_long = true;
+            return false;
+        }
         self.length += len;
         self.writer.writeAll(bytes[0..len]) catch return false;
         return true;

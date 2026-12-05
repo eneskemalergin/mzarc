@@ -288,6 +288,52 @@ test "[failure] - [source-document decode]: rejects damaged archives and keeps t
     }
 }
 
+/// `std.testing.io` that counts the bytes written to files.
+const CountingWrites = struct {
+    var written: u64 = 0;
+
+    fn write(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+        const n = try std.testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
+        written += n;
+        return n;
+    }
+
+    fn io(vtable: *std.Io.VTable) std.Io {
+        vtable.* = std.testing.io.vtable.*;
+        vtable.fileWritePositional = write;
+        return .{ .userdata = std.testing.io.userdata, .vtable = vtable };
+    }
+};
+
+test "[failure] - [source-document decode]: writes no more than the header declares" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    const source = try allocator.alloc(u8, 2 << 20);
+    defer allocator.free(source);
+    @memset(source, 'a');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source", .data = source });
+    _ = try source_document.encodeExact(std.testing.io, allocator, try pathIn(&tmp, &a, "source"), try pathIn(&tmp, &b, "arc"));
+    const blocks = try tmp.dir.readFileAlloc(std.testing.io, "arc", allocator, .unlimited);
+    defer allocator.free(blocks);
+    const zlib_stream = try handArchive(allocator, source_document.flag_source_document | codec.flag_lossless, 0, source);
+    defer allocator.free(zlib_stream);
+    var vtable: std.Io.VTable = undefined;
+    const io = CountingWrites.io(&vtable);
+
+    for ([_][]u8{ blocks, zlib_stream }) |archive| {
+        for ([_]u64{ 0, 1 << 20, source.len - 1 }) |declared| {
+            std.mem.writeInt(u64, archive[24..32], declared, .little);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "arc", .data = archive });
+            CountingWrites.written = 0;
+            try std.testing.expectError(error.StreamLengthMismatch, source_document.decode(io, allocator, try pathIn(&tmp, &a, "arc"), try pathIn(&tmp, &b, "out")));
+            try std.testing.expect(CountingWrites.written <= declared);
+        }
+    }
+}
+
 test "[failure] - [source-document inspect]: rejects every damaged archive in both modes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

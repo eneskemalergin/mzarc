@@ -165,26 +165,6 @@ pub inline fn decimalValue(m: *i64, zz: u32, scale: f64) u64 {
     return @bitCast(@as(f64, @floatFromInt(m.*)) / scale);
 }
 
-pub fn putVarint(list: *std.ArrayList(u8), gpa: Allocator, value: u64) !void {
-    var v = value;
-    while (v >= 0x80) : (v >>= 7) try list.append(gpa, @as(u8, @truncate(v)) | 0x80);
-    try list.append(gpa, @truncate(v));
-}
-
-pub fn getVarint(bytes: []const u8, pos: *usize) !u64 {
-    var value: u64 = 0;
-    var s: u6 = 0;
-    while (true) {
-        if (pos.* >= bytes.len) return error.Truncated;
-        const b = bytes[pos.*];
-        pos.* += 1;
-        value |= @as(u64, b & 0x7f) << s;
-        if (b & 0x80 == 0) return value;
-        if (s == 63) return error.Overflow;
-        s += 7;
-    }
-}
-
 const V32 = @Vector(32, u8);
 
 /// Decodes 32 Base64 characters into 24 bytes, storing 32 (the last 8 are scratch). Returns,

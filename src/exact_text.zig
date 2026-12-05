@@ -18,6 +18,14 @@ const Allocator = std.mem.Allocator;
 const number_mark: u8 = 0x01;
 const context_len = 40;
 
+/// What the model may hold; a reader refuses more. The writer starts the dictionary and the
+/// slots over after a block that passed `max_run_bytes` of run text or took every slot. Its
+/// blocks have less than 640 KiB of text and a new run takes two bytes of it, a character and
+/// what ends the run, so with the runs kept from before it never comes near `max_runs`.
+pub const max_run_bytes = 64 << 10;
+pub const max_runs = 1 << 19;
+pub const max_slots = 4096;
+
 /// Position of the next `needle` (at least two bytes) at or after `from`: a vector search for
 /// its first two bytes, then a full compare.
 pub fn find(hay: []const u8, from: usize, needle: []const u8) ?usize {
@@ -339,7 +347,7 @@ pub const Builder = struct {
     ctx: std.ArrayList(u8) = .empty,
     numbers: usize = 0,
     /// Runs already sent in earlier blocks; the dictionary's text bytes; whether this block
-    /// starts a fresh dictionary and slot map (the caps below were reached).
+    /// starts a fresh dictionary and slot map.
     sent_runs: usize = 0,
     run_bytes: usize = 0,
     fresh: bool = true,
@@ -358,9 +366,6 @@ pub const Builder = struct {
     int_prev: std.ArrayList(i64) = .empty,
     planned: bool = false,
 
-    /// Above these the next block starts over, so the model's memory stays bounded.
-    pub const max_run_bytes = 64 << 10;
-    pub const max_slots = 4096;
     /// Column storage kept from block to block. Each column keeps what its largest block took,
     /// so a document whose template keeps changing would otherwise hold ever more of it.
     const max_kept_bytes = 4 << 20;
@@ -441,7 +446,9 @@ pub const Builder = struct {
             try self.planBlock();
             self.planned = true;
         }
+        // The text from `lit` is not in a run yet, the text from `seen` not in the context.
         var lit: usize = 0;
+        var seen: usize = 0;
         var i: usize = 0;
         while (true) {
             i = nextNumberStart(t, i);
@@ -451,15 +458,21 @@ pub const Builder = struct {
                 i += 1;
                 continue;
             }
-            try self.context(t[lit..i]);
+            try self.context(t[seen..i]);
+            seen = i;
             const sk = self.ctx.items;
             const key = contextHash(sk[sk.len -| context_len..]);
-            const entry = try self.slot_of.getOrPut(gpa, key);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = @intCast(self.cols.items.len);
+            const slot = self.slot_of.get(key) orelse slot: {
+                if (self.cols.items.len == max_slots) {
+                    // Every slot is taken: a number in a new place stays in the text.
+                    i += n;
+                    continue;
+                }
+                const new: u32 = @intCast(self.cols.items.len);
                 try self.cols.append(gpa, .empty);
-            }
-            const slot = entry.value_ptr.*;
+                try self.slot_of.put(gpa, key, new);
+                break :slot new;
+            };
             try self.ctx.append(gpa, number_mark);
             try self.endRunWith(t[lit..i], 2 + @as(u64, slot));
             if (slot < self.direct.items.len and self.direct.items[slot]) {
@@ -480,9 +493,10 @@ pub const Builder = struct {
             self.numbers += 1;
             i += n;
             lit = i;
+            seen = i;
         }
         try self.run.appendSlice(gpa, t[lit..]);
-        try self.context(t[lit..]);
+        try self.context(t[seen..]);
     }
 
     /// An array position.
@@ -553,7 +567,7 @@ pub const Builder = struct {
             for (lists) |*c| c.clearAndFree(self.gpa);
         };
         self.fresh = false;
-        if (self.run_bytes > max_run_bytes or self.cols.items.len > max_slots) {
+        if (self.run_bytes > max_run_bytes or self.cols.items.len == max_slots) {
             self.ids.clearRetainingCapacity();
             self.order.clearRetainingCapacity();
             _ = self.arena.reset(.retain_capacity);
@@ -584,19 +598,23 @@ pub const Runs = struct {
 
     pub fn add(self: *Runs, blob: []const u8) !void {
         var p: usize = 0;
-        const fresh = try getVarint(blob, &p);
-        if (fresh > 1) return error.BadRuns;
-        if (fresh == 1) {
-            self.text.clearRetainingCapacity();
-            self.spans.clearRetainingCapacity();
+        switch (try getVarint(blob, &p)) {
+            // Only a block before has a dictionary to add to, and only one the writer would keep.
+            0 => if (self.text.items.len == 0 or self.text.items.len - 32 > max_run_bytes) return error.BadRuns,
+            1 => {
+                self.text.clearRetainingCapacity();
+                self.spans.clearRetainingCapacity();
+            },
+            else => return error.BadRuns,
         }
         const n = try getVarint(blob, &p);
-        if (n > blob.len) return error.BadRuns;
+        if (n > blob.len or n > max_runs - self.spans.items.len) return error.BadRuns;
         if (self.text.items.len > 0) self.text.shrinkRetainingCapacity(self.text.items.len - 32);
+        try self.spans.ensureUnusedCapacity(self.gpa, @intCast(n));
         for (0..@intCast(n)) |_| {
             const len = try getVarint(blob, &p);
             if (len > blob.len - p) return error.BadRuns;
-            try self.spans.append(self.gpa, .{ @intCast(self.text.items.len), @intCast(len) });
+            self.spans.appendAssumeCapacity(.{ @intCast(self.text.items.len), @intCast(len) });
             try self.text.appendSlice(self.gpa, blob[p..][0..@intCast(len)]);
             p += @intCast(len);
         }
@@ -662,7 +680,7 @@ pub const Columns = struct {
     pub fn init(gpa: Allocator, data: []const u8) !Columns {
         var p: usize = 0;
         const n64 = try getVarint(data, &p);
-        if (n64 > data.len) return error.BadColumns;
+        if (n64 > max_slots) return error.BadColumns;
         const n: usize = @intCast(n64);
         // Most slots are empty in any one block, so only the others get read state.
         const header = p;
@@ -706,7 +724,7 @@ pub const Columns = struct {
                 // count, mode, then layout, digit-count and bits streams, then escapes.
                 var q = sl.cursor;
                 const col = data[0..sl.col_end];
-                _ = try getVarint(col, &q);
+                const count = try getVarint(col, &q);
                 if (q >= col.len) return error.BadColumns;
                 sl.mode = col[q];
                 q += 1;
@@ -719,6 +737,7 @@ pub const Columns = struct {
                     q += @intCast(plen);
                     en.* = q;
                 }
+                if (count != ends[0] - starts[0]) return error.BadColumns;
                 const w: usize = if (sl.mode & mode_wide != 0) 8 else 4;
                 const nbits = ends[2] - starts[2];
                 if (sl.mode & mode_planes != 0 and nbits % w != 0) return error.BadColumns;
@@ -908,7 +927,8 @@ fn formatInt(buf: *[64]u8, x: i64) []const u8 {
     return buf[i..20];
 }
 
-fn putVarint(list: *std.ArrayList(u8), gpa: Allocator, value: u64) !void {
+/// Appends `value` as unsigned LEB128, the varint of every section.
+pub fn putVarint(list: *std.ArrayList(u8), gpa: Allocator, value: u64) !void {
     var v = value;
     while (v >= 0x80) : (v >>= 7) try list.append(gpa, @as(u8, @truncate(v)) | 0x80);
     try list.append(gpa, @truncate(v));
@@ -921,9 +941,10 @@ pub fn getVarint(bytes: []const u8, pos: *usize) !u64 {
         if (pos.* >= bytes.len) return error.Truncated;
         const b = bytes[pos.*];
         pos.* += 1;
+        // The tenth byte holds the 64th bit and nothing else.
+        if (s == 63 and b > 1) return error.Overflow;
         value |= @as(u64, b & 0x7f) << s;
         if (b & 0x80 == 0) return value;
-        if (s == 63) return error.Overflow;
         s += 7;
     }
 }
@@ -1045,6 +1066,62 @@ test "[property] - [exact text model]: a float column with a long escaped value 
     defer cols.deinit(gpa);
     for (vals) |v| try std.testing.expectEqualStrings(v, try cols.next(0));
     try std.testing.expect(cols.done());
+}
+
+test "[failure] - [exact text model]: a float column whose value count is wrong is refused" {
+    const gpa = std.testing.allocator;
+    // One slot of floats: count, mode, one layout byte, one digit count, the four bits of 1.5.
+    for ([_]u8{ 0, 1, 2 }) |count| {
+        const column = [_]u8{ count, 0, 1, 0, 1, 2, 4, 0, 0, 0xc0, 0x3f };
+        const blob = [_]u8{ 1, 2, column.len } ++ column ++ @as([32]u8, @splat(0));
+        if (count != 1) {
+            try std.testing.expectError(error.BadColumns, Columns.init(gpa, blob[0 .. 3 + column.len]));
+            continue;
+        }
+        var cols = try Columns.init(gpa, blob[0 .. 3 + column.len]);
+        defer cols.deinit(gpa);
+        try std.testing.expectEqualStrings("1.5", try cols.next(0));
+        try std.testing.expect(cols.done());
+    }
+}
+
+test "[edge] - [exact text model]: a varint takes ten bytes and no bit past the 64th" {
+    const ones: [9]u8 = @splat(0xff);
+    for ([_]struct { last: u8, value: ?u64 }{ .{ .last = 1, .value = std.math.maxInt(u64) }, .{ .last = 2, .value = null }, .{ .last = 0x81, .value = null } }) |case| {
+        var at: usize = 0;
+        const bytes = ones ++ [_]u8{ case.last, 0 };
+        if (case.value) |v| try std.testing.expectEqual(v, try getVarint(&bytes, &at)) else try std.testing.expectError(error.Overflow, getVarint(&bytes, &at));
+    }
+}
+
+test "[property] - [exact text model]: with every slot taken, numbers in new places stay in the text" {
+    const gpa = std.testing.allocator;
+    const zc = try gpa.create(zipir.deflate.Compressor);
+    defer gpa.destroy(zc);
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    var runs: Runs = .{ .gpa = gpa };
+    defer runs.deinit();
+    // A hashed place for each number, and one place that comes back throughout.
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    for (0..max_slots + 500) |k| {
+        for (std.fmt.hex(std.hash.int(k) *% 0x9E3779B97F4A7C15 +% k)) |c| try doc.append(gpa, 'a' + c % 16);
+        try doc.print(gpa, "{d}<a-place-that-returns-with-enough-text-before-it=\"{d}\">", .{ k % 7, k });
+    }
+    for (0..2) |round| {
+        try b.text(doc.items);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try rebuildBlock(gpa, &runs, &b, zc, "", &out);
+        try std.testing.expectEqualStrings(doc.items, out.items);
+        try std.testing.expectEqual(@as(usize, max_slots), b.cols.items.len);
+        b.nextBlock();
+        // A full slot map starts over, so the next block can open its own.
+        try std.testing.expectEqual(@as(usize, 0), b.cols.items.len);
+        try std.testing.expect(b.fresh);
+        _ = round;
+    }
 }
 
 test "[fuzz] - [exact text model]: damaged columns read as errors or values, never out of bounds" {
