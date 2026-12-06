@@ -141,10 +141,8 @@ check_mzml_dump() {
     # Byte 4000 is inside the second spectrum, after the dump has started writing.
     head -c 4000 "$mzml_fixture" >"$scratch/truncated.mzML"
     printf 'keep' >"$scratch/existing.bin"
-    if "$mzarc" dump "$scratch/truncated.mzML" -o "$scratch/existing.bin" >/dev/null 2>&1; then
-        echo "FAIL truncated mzML dump accepted" >&2
-        return 1
-    fi
+    expect_rejection 'mzML dump rejects a truncated document' '' 'error: InvalidXml' \
+        "$mzarc" dump "$scratch/truncated.mzML" -o "$scratch/existing.bin"
     if [[ $(<"$scratch/existing.bin") != keep ]]; then
         echo "FAIL failed mzML dump replaced its destination" >&2
         return 1
@@ -200,26 +198,26 @@ peak_limit_mzml() {
 }
 
 check_mzml_dump_peak_limit() {
-    local limit=524288 width
+    local limit=524288 entry width error
     peak_limit_mzml "$limit" 8 >"$scratch/limit.mzML"
     run_quiet 'mzML dump at the peak limit' "$mzarc" dump "$scratch/limit.mzML" -o "$scratch/limit.bin"
     if (($(wc -c <"$scratch/limit.bin") != 28 + 12 * limit)); then
         echo "FAIL mzML dump at the peak limit size" >&2
         return 1
     fi
-    for width in 8 4; do
+    # The m/z array's bytes stop the 64-bit case first, the peak count the 32-bit one.
+    for entry in '8 LimitExceeded' '4 BlockResourceLimit'; do
+        read -r width error <<<"$entry"
         peak_limit_mzml $((limit + 1)) "$width" >"$scratch/over.mzML"
         printf 'keep' >"$scratch/existing.bin"
-        if "$mzarc" dump "$scratch/over.mzML" -o "$scratch/existing.bin" >/dev/null 2>&1; then
-            echo "FAIL mzML dump accepted $((limit + 1)) peaks with $((width * 8))-bit m/z" >&2
-            return 1
-        fi
+        expect_rejection "mzML dump rejects one peak over the limit with $((width * 8))-bit m/z" '' "error: $error" \
+            "$mzarc" dump "$scratch/over.mzML" -o "$scratch/existing.bin"
         if [[ $(<"$scratch/existing.bin") != keep ]]; then
             echo "FAIL over-limit mzML dump replaced its destination" >&2
             return 1
         fi
     done
-    echo "PASS mzML dump rejects one peak over the limit"
+    echo "PASS over-limit mzML dump keeps destination"
 }
 
 check_dump_inspect_median() {
@@ -260,19 +258,14 @@ check_mzml_archives() {
     # Byte 28 is the first m/z of the first spectrum; zero is neither the source value nor its quantization.
     printf '\0\0\0\0\0\0\0\0' | dd \
         of="$scratch/lossy-dump-invalid.bin" bs=1 seek=28 count=8 conv=notrunc 2>/dev/null
-    if "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump-invalid.bin" --mode=mzml-lossy >/dev/null 2>&1; then
-        echo "FAIL mzML lossy bounds validation accepted a changed m/z" >&2
-        return 1
-    fi
-    if "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump.bin" --mode=mzml-lossy --intensity-quant 4096 >/dev/null 2>&1; then
-        echo "FAIL mzML lossy bounds validation accepted --intensity-quant" >&2
-        return 1
-    fi
-    echo "PASS mzML lossy bounds validation rejects a changed m/z"
+    expect_rejection 'mzML lossy bounds validation rejects a changed m/z' '*FAIL mz_quantized_values*' 'error: ValidationFailed' \
+        "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump-invalid.bin" --mode=mzml-lossy
+    expect_rejection 'mzML lossy bounds validation rejects --intensity-quant' '' 'error: InvalidArguments' \
+        "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump.bin" --mode=mzml-lossy --intensity-quant 4096
 
     output=$("$mzarc" inspect "$scratch/lossy-doc.mzarc" 2>&1)
     if [[ $output != *"kind: source document"* || $output != *"mode: lossy"* ||
-        $output != *"document bytes: $(wc -c <"$scratch/lossy.mzML" | tr -d ' ')"* ]]; then
+        $output$'\n' != *$'\n'"document bytes: $(wc -c <"$scratch/lossy.mzML" | tr -d ' ')"$'\n'* ]]; then
         printf '%s\n' "$output" >&2
         echo "FAIL mzML archive inspect" >&2
         return 1
@@ -296,11 +289,8 @@ check_mzml_archives() {
     expect_rejection 'mzML lossy encode names an array that holds a spectrum' '' "$place" \
         "$mzarc" encode "$scratch/nested.mzML" -o "$scratch/rejected.mzarc" --lossy
 
-    if "$mzarc" encode "$mzml_fixture" -o "$scratch/rejected.mzarc" --intensity-quant 4096 >/dev/null 2>&1; then
-        echo "FAIL mzML encode accepted a Dump V1 option" >&2
-        return 1
-    fi
-    echo "PASS mzML encode rejects Dump V1 options"
+    expect_rejection 'mzML encode rejects Dump V1 options' '' '--intensity-quant does not apply to mzML input' \
+        "$mzarc" encode "$mzml_fixture" -o "$scratch/rejected.mzarc" --intensity-quant 4096
 }
 
 check_inspect_json_path() {
@@ -339,16 +329,14 @@ check_output_is_input() {
     local entry command input output flag
     for entry in "${cases[@]}"; do
         IFS='|' read -r command input output flag <<<"$entry"
-        if "$mzarc" "$command" "$input" -o "$output" ${flag:+"$flag"} >/dev/null 2>&1; then
-            echo "FAIL $command accepted its input as the output: $output" >&2
-            return 1
-        fi
+        expect_rejection "$command${flag:+ $flag} refuses its input as the output: ${output#"$scratch/"}" '' 'error: OutputIsInput' \
+            "$mzarc" "$command" "$input" -o "$output" ${flag:+"$flag"}
     done
     if ! cmp -s "$mzml_fixture" "$copy" || ! cmp -s "$scratch/same-before.mzarc" "$archive"; then
         echo "FAIL a refused same-path command changed its input" >&2
         return 1
     fi
-    echo "PASS commands refuse an output that is the input"
+    echo "PASS a refused command leaves its input unchanged"
 }
 
 # Runs a command under a 24 MiB address-space limit.
