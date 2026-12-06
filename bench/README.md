@@ -108,7 +108,7 @@ bench/venv/bin/python -I bench/summary.py
 - `run.sh` needs Zig 0.16.0, zebrac 0.6.2, gzip, pigz, zstd, xz, and jq on `PATH`, and MScompress at `tools/bin/mscompress-msz` ([tools/README.md](../tools/README.md)). zebrac is Linux-only and needs `perf_event_open`; the runner has no fallback measurement source.
 - Each operation is one direct zebrac command. The runner requires the reported arguments, sample counts, failure count, and units to match the request before it keeps a result.
 - The release version in `build.zig.zon` must match the latest released entry in `CHANGELOG.md`; every other tool's version is queried directly.
-- A run writes to ignored `tmp/bench/runs/`. An accepted run is copied to `results/LABEL/` without its zebrac JSON, and `summary.py` rebuilds this page from those directories; `report.py` redraws one input's report and figures from its rows.
+- A run writes to ignored `tmp/bench/runs/`, under a name that ends in `.partial` until it finishes. An accepted run is copied to `results/LABEL/` without its zebrac JSON, and `summary.py` rebuilds this page from those directories; `report.py` redraws one input's report and figures from its rows.
 - `bash bench/run.sh --check` checks the harness on the tiny parser example in the data root (`~/Github/data/mzml`, or `MZARC_DATA`): argument rejection, output ownership, missing tools, failed validation, malformed zebrac results, and one complete sanity report. Parser examples need `--sanity`, which labels the report as a wiring check and draws no figures.
 - Only the figures and reports use Python, from the pinned `bench/venv`; the mzarc build, its tests, and the measurements do not.
 

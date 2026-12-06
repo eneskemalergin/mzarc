@@ -8,7 +8,8 @@ Usage: bench/run.sh [options] input.mzML
        bench/run.sh --check
 
 Options:
-  --output DIR    New result directory under tmp/bench/runs by default.
+  --output DIR    New result directory, under tmp/bench/runs by default. It is
+                  named DIR.partial until the run finishes.
   --threads N     Fixed parallel worker count (default: 4).
   --samples N     Exact zebrac sample count per operation, 1 to 10000 (default: 5).
   --sanity        Label parser-example output as a sanity check.
@@ -125,8 +126,20 @@ EOF
         MZARC_BENCH_ZEBRAC="$benchmark_check_root/fake/zebrac" \
         bash "$self" --sanity --samples 1 \
         --output "$benchmark_check_root/malformed" "$tiny"
-    [[ ! -e "$benchmark_check_root/malformed/report.md" ]] || \
+    [[ ! -e "$benchmark_check_root/malformed" && -d "$benchmark_check_root/malformed.partial" ]] || \
+        fail 'a stopped run did not keep its partial name'
+    [[ ! -e "$benchmark_check_root/malformed.partial/report.md" ]] || \
         fail 'malformed zebrac result produced a report'
+
+    # A benchmark takes zebrac from PATH, refuses another version, and ignores the replaced tools.
+    mkdir "$benchmark_check_root/other-zebrac"
+    printf '#!/usr/bin/env bash\necho "zebrac 0.6.3"\n' >"$benchmark_check_root/other-zebrac/zebrac"
+    chmod +x "$benchmark_check_root/other-zebrac/zebrac"
+    expect_failure 'other zebrac version' 'zebrac 0.6.2 is required, found: zebrac 0.6.3' \
+        env PATH="$benchmark_check_root/other-zebrac:$PATH" MZARC_BENCH_CHECKING=true \
+        MZARC_BENCH_MSCOMPRESS="$benchmark_check_root/missing-mscompress" \
+        bash "$self" --samples 1 \
+        --output "$benchmark_check_root/other" "$repo_root/test/fixtures/small.mzML"
 
     # The fake cmp gets its own PATH entry; the fake zebrac above must not shadow the real one.
     real_cmp=$(command -v cmp) || fail 'cmp is unavailable'
@@ -144,11 +157,11 @@ EOF
         env PATH="$benchmark_check_root/fake-cmp:$PATH" \
         bash "$self" --sanity --samples 1 \
         --output "$benchmark_check_root/validation" "$tiny"
-    [[ ! -e "$benchmark_check_root/validation/report.md" ]] || \
+    [[ ! -e "$benchmark_check_root/validation" && ! -e "$benchmark_check_root/validation.partial/report.md" ]] || \
         fail 'failed validation produced a report'
 
     if ! output=$(bash "$self" --sanity --samples 1 \
-        --output "$benchmark_check_root/success" "$tiny" 2>&1); then
+        --output "$benchmark_check_root/success/" "$tiny" 2>&1); then
         printf '%s\n' "$output" >&2
         fail 'complete sanity run'
     fi
@@ -300,17 +313,24 @@ if [[ -z "$output_dir" ]]; then
 elif [[ "$output_dir" != /* ]]; then
     output_dir="$repo_root/$output_dir"
 fi
-if [[ -e "$output_dir" ]]; then
-    echo "error: output already exists: $output_dir" >&2
-    exit 1
-fi
+# A run writes under a name that marks it as unfinished, and takes its own name at the end.
+finished_dir=$(realpath -m -- "$output_dir")
+readonly finished_dir
+readonly output_dir="$finished_dir.partial"
+for path in "$finished_dir" "$output_dir"; do
+    if [[ -e "$path" ]]; then
+        echo "error: output already exists: $path" >&2
+        exit 1
+    fi
+done
 
 zig=$(command -v zig || true)
 readonly zig
 readonly mzarc="$repo_root/zig-out/bin/mzarc"
 zebrac=$(command -v zebrac || true)
 mscompress="$repo_root/tools/bin/mscompress-msz"
-if [[ ${MZARC_BENCH_CHECKING:-} == true ]]; then
+# `--check` puts its own tools in place of these, in sanity runs only.
+if [[ "$sanity" == true && ${MZARC_BENCH_CHECKING:-} == true ]]; then
     zebrac="${MZARC_BENCH_ZEBRAC:-$zebrac}"
     mscompress="${MZARC_BENCH_MSCOMPRESS:-$mscompress}"
 fi
@@ -335,6 +355,10 @@ done
 readonly python="$repo_root/bench/venv/bin/python"
 if [[ ! -x "$python" ]]; then
     echo "error: bench/venv is missing; run: bash bench/setup.sh" >&2
+    exit 1
+fi
+if ! "$python" -I -c 'import matplotlib, numpy, PIL' 2>/dev/null; then
+    echo "error: bench/venv cannot load its packages; run: bash bench/setup.sh" >&2
     exit 1
 fi
 gzip_bin=$(command -v gzip)
@@ -371,11 +395,11 @@ if [[ ! "$zmz_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 zebrac_version=$("$zebrac" --version)
-zebrac_json_version=${zebrac_version#zebrac }
-if [[ -z "$zebrac_json_version" || "$zebrac_json_version" == "$zebrac_version" ]]; then
-    echo "error: unexpected zebrac version output: $zebrac_version" >&2
+if [[ "$zebrac_version" != 'zebrac 0.6.2' ]]; then
+    echo "error: zebrac 0.6.2 is required, found: $zebrac_version" >&2
     exit 1
 fi
+zebrac_json_version=${zebrac_version#zebrac }
 gzip_version=$("$gzip_bin" --version | sed -n '1p')
 pigz_version=$("$pigz_bin" --version)
 zstd_version=$("$zstd_bin" --version | sed -E 's/^.* v([^,]+),.*$/zstd \1/')
@@ -937,4 +961,5 @@ if [[ "$sanity" == true ]]; then
     report_args+=(--sanity)
 fi
 "$python" -I "$repo_root/bench/report.py" "${report_args[@]}"
-echo "report: $output_dir/report.md"
+mv -T -- "$output_dir" "$finished_dir"
+echo "report: $finished_dir/report.md"

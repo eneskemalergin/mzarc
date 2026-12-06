@@ -248,7 +248,8 @@ class Summary:
                 "counts, failure count, and units to match the request before it keeps a result.",
                 "- The release version in `build.zig.zon` must match the latest released entry in `CHANGELOG.md`; "
                 "every other tool's version is queried directly.",
-                "- A run writes to ignored `tmp/bench/runs/`. An accepted run is copied to `results/LABEL/` without "
+                "- A run writes to ignored `tmp/bench/runs/`, under a name that ends in `.partial` until it finishes. "
+                "An accepted run is copied to `results/LABEL/` without "
                 "its zebrac JSON, and `summary.py` rebuilds this page from those directories; `report.py` redraws "
                 "one input's report and figures from its rows.",
                 "- `bash bench/run.sh --check` checks the harness on the tiny parser example in the data root "
