@@ -83,6 +83,8 @@ Convert an mzML file to Dump V1, encode its retained spectra, and inspect the ar
 ./zig-out/bin/mzarc inspect input.mzarc
 ```
 
+`dump` refuses an mzML array whose values do not match its declared length, and names the spectrum and the array. Lossy `encode` does the same, but only for the arrays it quantizes. A Dump V1 archive holds spectra of MS levels 1 and 2 with m/z that never decreases. `dump` sorts by m/z but writes every MS level, so `encode` refuses a dump that has MS3 spectra (`UnsupportedMsLevel`). Archives of the mzML document take any level.
+
 Decode and validate a lossless round trip:
 
 ```bash
@@ -90,7 +92,9 @@ Decode and validate a lossless round trip:
 ./zig-out/bin/mzarc validate input.bin restored.bin --mode=lossless
 ```
 
-The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. Run `zig build` for a native-host Debug binary with symbols.
+`validate` compares two Dump V1 files value by value. It does not check that `encode` would take them.
+
+The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. On x86-64 it also carries a copy of the exact archives' codec built for x86-64-v3 and uses it on CPUs that support that level; both copies write the same bytes. `-Dexact-v3=false` leaves the copy out, for a binary of 1.1 MB instead of 1.9 MB. Run `zig build` for a native-host Debug binary with symbols.
 
 ## Benchmark
 
