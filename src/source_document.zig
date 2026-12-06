@@ -115,8 +115,7 @@ pub const Summary = struct {
     offsets_corrected: u64 = 0,
 };
 
-// ---------------------------------------------------------------------------------------------
-// Shared stream plumbing
+// --- Shared stream plumbing ---
 
 /// A writer that counts and CRCs the bytes it forwards to the compressor.
 const StreamHasher = struct {
@@ -186,8 +185,7 @@ const ArchiveWriter = struct {
     }
 };
 
-// ---------------------------------------------------------------------------------------------
-// Encode
+// --- Encode ---
 
 pub fn encodeExact(io: std.Io, allocator: Allocator, input_path: []const u8, output_path: []const u8) !Summary {
     const input_file = try std.Io.Dir.cwd().openFile(io, input_path, .{});
@@ -785,8 +783,7 @@ pub fn encodeLossy(io: std.Io, allocator: Allocator, input_path: []const u8, out
     return summary;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Decode
+// --- Decode ---
 
 /// Reads the decompressed stream with a CRC over everything read. A stream that runs past the
 /// length the header declares fails there.

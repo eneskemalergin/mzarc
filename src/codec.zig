@@ -859,7 +859,8 @@ pub fn encodeDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8, 
 /// file makes btrfs and ext4 write the new file's data out before the rename returns, which
 /// can cost as much as producing the file, so an existing file is first renamed aside and
 /// removed once the new file is in place; if placing it fails, the old file is moved back. The
-/// destination never holds a partial file. A symbolic link there is replaced, not followed.
+/// destination never holds a partial file. A symbolic link there is replaced, not followed. A
+/// file another process puts there in the meantime is replaced too.
 /// Anything other than a file or a symbolic link is left to `replace`, which refuses it.
 pub fn publish(io: std.Io, atomic: *std.Io.File.Atomic) !void {
     // The new file always goes in with a plain rename: sshfs, NFS, and other filesystems do not

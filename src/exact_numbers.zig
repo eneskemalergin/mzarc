@@ -141,7 +141,8 @@ pub fn render(buf: *[48]u8, v: f64, n: u8, layout: Layout) ?[]const u8 {
     if (notation == 0) {
         if (d.exp10 >= 0) {
             const int_len: usize = @intCast(d.exp10 + 1);
-            if (int_len > n) return null; // would need zeros past the digits
+            // A value this large would need zeros past its digits.
+            if (int_len > n) return null;
             @memcpy(buf[o..][0..int_len], dg[0..int_len]);
             o += int_len;
             if (int_len < n) {

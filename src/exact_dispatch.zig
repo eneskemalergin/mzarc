@@ -32,12 +32,6 @@ pub fn decode(gpa: std.mem.Allocator, source: Source, sink: Sink) Error!void {
     return archive.decode(gpa, source, sink);
 }
 
-/// Which instance runs on this machine, for diagnostics and tests.
-pub fn instance() enum { native, x86_64_v3, baseline } {
-    if (options.v3_object) return if (v3Usable()) .x86_64_v3 else .baseline;
-    return .native;
-}
-
 var v3_cache: u8 = 0;
 
 fn v3Usable() bool {

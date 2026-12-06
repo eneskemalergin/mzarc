@@ -312,7 +312,8 @@ const spread: [32]i32 = blk: {
         m[4 * k + 0] = 3 * k + 2;
         m[4 * k + 1] = 3 * k + 1;
         m[4 * k + 2] = 3 * k;
-        m[4 * k + 3] = 3 * k; // masked off below
+        // The fourth byte is masked off after the shuffle.
+        m[4 * k + 3] = 3 * k;
     }
     break :blk m;
 };
