@@ -27,23 +27,21 @@ fn validateRecordPadding(header: []const u8) !void {
     }
 }
 
-pub const DumpEntry = struct {
-    payload_offset: u64,
-    precursor_bits: u64,
-    scan_id: u32,
-    rt_bits: u32,
-    peak_count: u32,
+/// What encode keeps of each record until it reads the record's block. It is four bytes, so the
+/// state that grows with the file stays under 2 MB at the most records a file may hold.
+pub const RecordShape = packed struct(u32) {
+    peak_count: u24,
     ms_level: u8,
 };
 
 pub const DumpIndex = struct {
-    entries: []DumpEntry,
-    total_peaks: u64,
-    ms1_count: usize,
-    ms2_count: usize,
+    records: std.ArrayList(RecordShape) = .empty,
+    total_peaks: u64 = 0,
+    ms1_count: usize = 0,
+    ms2_count: usize = 0,
 
-    pub fn deinit(self: DumpIndex, allocator: Allocator) void {
-        allocator.free(self.entries);
+    pub fn deinit(self: *DumpIndex, allocator: Allocator) void {
+        self.records.deinit(allocator);
     }
 };
 
@@ -163,60 +161,44 @@ pub fn readExactAt(file: std.Io.File, io: std.Io, bytes: []u8, offset: u64) !voi
     if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.UnexpectedEndOfStream;
 }
 
-/// Scan Dump V1 structure without retaining peak arrays. Caller owns `entries`.
-pub fn scanFile(
-    allocator: Allocator,
-    io: std.Io,
-    file: std.Io.File,
-    max_spectra: usize,
-) !DumpIndex {
-    const file_size = (try file.stat(io)).size;
-    var entries: std.ArrayList(DumpEntry) = .empty;
-    errdefer entries.deinit(allocator);
+/// Reads and checks the record header at `offset`, and returns the offset where the record ends.
+fn readRecordHeader(file: std.Io.File, io: std.Io, header: *[record_header_len]u8, offset: u64, file_size: u64, max_peaks: usize) !u64 {
+    if (file_size - offset < record_header_len) return error.UnexpectedEndOfStream;
+    try readExactAt(file, io, header, offset);
+    try validateRecordPadding(header);
+    const peak_count = readIntLe(u32, header[20..24]);
+    if (peak_count > max_peaks) return error.BlockResourceLimit;
+    const end = try std.math.add(u64, offset, try recordLen(peak_count));
+    if (end > file_size) return error.UnexpectedEndOfStream;
+    return end;
+}
 
-    var total_peaks: u64 = 0;
-    var ms1_count: usize = 0;
-    var ms2_count: usize = 0;
+/// Scans the record headers of a dump, reading no peaks. Rejects what `countRecords` rejects
+/// and any MS level but 1 and 2.
+pub fn scanFile(allocator: Allocator, io: std.Io, file: std.Io.File, max_records: usize, max_peaks: u24) !DumpIndex {
+    const file_size = (try file.stat(io)).size;
+    var index: DumpIndex = .{};
+    errdefer index.deinit(allocator);
+    // Room for the most records the file can hold, so the list never moves while it grows.
+    try index.records.ensureTotalCapacityPrecise(allocator, @intCast(@min(max_records, file_size / record_header_len)));
+
     var has_unsupported_ms_level = false;
     var offset: u64 = 0;
     while (offset < file_size) {
-        if (entries.items.len == max_spectra) return error.FileResourceLimit;
-        if (file_size - offset < record_header_len) return error.UnexpectedEndOfStream;
-
+        if (index.records.items.len == max_records) return error.FileResourceLimit;
         var header: [record_header_len]u8 = undefined;
-        try readExactAt(file, io, &header, offset);
-        try validateRecordPadding(&header);
-        const peak_count = readIntLe(u32, header[20..24]);
-        const payload_bytes = try std.math.mul(u64, peak_count, @sizeOf(f64) + @sizeOf(f32));
-        const payload_offset = try std.math.add(u64, offset, record_header_len);
-        const next_offset = try std.math.add(u64, payload_offset, payload_bytes);
-        if (next_offset > file_size) return error.UnexpectedEndOfStream;
-
-        const ms_level = header[8];
-        switch (ms_level) {
-            1 => ms1_count += 1,
-            2 => ms2_count += 1,
+        offset = try readRecordHeader(file, io, &header, offset, file_size, max_peaks);
+        const shape: RecordShape = .{ .peak_count = @intCast(readIntLe(u32, header[20..24])), .ms_level = header[8] };
+        switch (shape.ms_level) {
+            1 => index.ms1_count += 1,
+            2 => index.ms2_count += 1,
             else => has_unsupported_ms_level = true,
         }
-        total_peaks = try std.math.add(u64, total_peaks, peak_count);
-        try entries.append(allocator, .{
-            .payload_offset = payload_offset,
-            .precursor_bits = readIntLe(u64, header[12..20]),
-            .scan_id = readIntLe(u32, header[0..4]),
-            .rt_bits = readIntLe(u32, header[4..8]),
-            .peak_count = peak_count,
-            .ms_level = ms_level,
-        });
-        offset = next_offset;
+        index.total_peaks = try std.math.add(u64, index.total_peaks, shape.peak_count);
+        index.records.appendAssumeCapacity(shape);
     }
     if (has_unsupported_ms_level) return error.UnsupportedMsLevel;
-
-    return .{
-        .entries = try entries.toOwnedSlice(allocator),
-        .total_peaks = total_peaks,
-        .ms1_count = ms1_count,
-        .ms2_count = ms2_count,
-    };
+    return index;
 }
 
 fn readExact(reader: *std.Io.File.Reader, bytes: []u8) !void {
@@ -234,30 +216,43 @@ fn readFloatsInto(reader: *std.Io.File.Reader, comptime T: type, values: []T) !v
     for (values) |*value| value.* = @bitCast(@byteSwap(@as(Int, @bitCast(value.*))));
 }
 
-/// Returned peak slices belong to `scratch`, which must outlive the active block.
-pub fn readSpectrumAt(
-    scratch: Allocator,
-    reader: *std.Io.File.Reader,
-    entry: DumpEntry,
-) !RawSpectrum {
-    try reader.seekTo(entry.payload_offset);
-    const mz = try scratch.alloc(f64, entry.peak_count);
-    const intensity = try scratch.alloc(f32, entry.peak_count);
-    try readFloatsInto(reader, f64, mz);
-    try readFloatsInto(reader, f32, intensity);
+fn spectrumOf(header: *const [record_header_len]u8, mz: []f64, intensity: []f32) RawSpectrum {
     return .{
-        .scan_id = entry.scan_id,
-        .rt_seconds = @bitCast(entry.rt_bits),
-        .ms_level = entry.ms_level,
-        .precursor_mz = @bitCast(entry.precursor_bits),
+        .scan_id = readIntLe(u32, header[0..4]),
+        .rt_seconds = @bitCast(readIntLe(u32, header[4..8])),
+        .ms_level = header[8],
+        .precursor_mz = @bitCast(readIntLe(u64, header[12..20])),
         .mz = mz,
         .intensity = intensity,
     };
 }
 
-/// Return the serialized Dump V1 length for one spectrum.
+/// Reads the record at `offset`, which a scan found to have this `shape`. Returned peak slices
+/// belong to `scratch`, which must outlive the active block.
+pub fn readSpectrumAt(scratch: Allocator, reader: *std.Io.File.Reader, offset: u64, shape: RecordShape) !RawSpectrum {
+    try reader.seekTo(offset);
+    var header: [record_header_len]u8 = undefined;
+    try readExact(reader, &header);
+    if (readIntLe(u32, header[20..24]) != shape.peak_count or header[8] != shape.ms_level) return error.InputChanged;
+    const mz = try scratch.alloc(f64, shape.peak_count);
+    const intensity = try scratch.alloc(f32, shape.peak_count);
+    try readFloatsInto(reader, f64, mz);
+    try readFloatsInto(reader, f32, intensity);
+    return spectrumOf(&header, mz, intensity);
+}
+
+/// The serialized Dump V1 length of one spectrum.
 pub fn recordLen(peak_count: u32) !u64 {
-    return std.math.add(u64, record_header_len, try std.math.mul(u64, peak_count, @sizeOf(f64) + @sizeOf(f32)));
+    return recordsLen(1, peak_count);
+}
+
+/// The serialized Dump V1 length of `record_count` spectra with `peak_count` peaks in all.
+pub fn recordsLen(record_count: u64, peak_count: u64) !u64 {
+    return std.math.add(
+        u64,
+        try std.math.mul(u64, record_count, record_header_len),
+        try std.math.mul(u64, peak_count, @sizeOf(f64) + @sizeOf(f32)),
+    );
 }
 
 /// Walks every record header of `file` and returns the record count, reading no payload.
@@ -269,14 +264,8 @@ pub fn countRecords(io: std.Io, file: std.Io.File, max_records: usize, max_peaks
     var offset: u64 = 0;
     while (offset < file_size) {
         if (count == max_records) return error.FileResourceLimit;
-        if (file_size - offset < record_header_len) return error.UnexpectedEndOfStream;
         var header: [record_header_len]u8 = undefined;
-        try readExactAt(file, io, &header, offset);
-        try validateRecordPadding(&header);
-        const peak_count = readIntLe(u32, header[20..24]);
-        if (peak_count > max_peaks) return error.BlockResourceLimit;
-        offset = try std.math.add(u64, offset, try recordLen(peak_count));
-        if (offset > file_size) return error.UnexpectedEndOfStream;
+        offset = try readRecordHeader(file, io, &header, offset, file_size, max_peaks);
         count += 1;
     }
     return count;
@@ -314,14 +303,7 @@ pub const RecordReader = struct {
         try self.intensity.resize(allocator, peak_count);
         try readFloatsInto(&self.file_reader, f64, self.mz.items);
         try readFloatsInto(&self.file_reader, f32, self.intensity.items);
-        return .{
-            .scan_id = readIntLe(u32, header[0..4]),
-            .rt_seconds = @bitCast(readIntLe(u32, header[4..8])),
-            .ms_level = header[8],
-            .precursor_mz = @bitCast(readIntLe(u64, header[12..20])),
-            .mz = self.mz.items,
-            .intensity = self.intensity.items,
-        };
+        return spectrumOf(&header, self.mz.items, self.intensity.items);
     }
 };
 

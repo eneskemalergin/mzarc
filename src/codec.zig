@@ -685,53 +685,83 @@ pub fn readFileAlloc(io: std.Io, path: []const u8, allocator: Allocator) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(std.math.maxInt(usize)));
 }
 
-const ArchiveBlock = struct {
-    offset: u64,
-    total_bytes: u64,
+/// Where each record of the decoded dump starts. Every offset would take eight bytes a record,
+/// so only one in 64 is stored and the peak counts give the rest.
+const RecordOffsets = struct {
+    const stride = 64;
+
+    /// In output order.
+    peak_counts: []const u32,
+    marks: []const u64,
+    output_bytes: u64,
+
+    fn init(allocator: Allocator, peak_counts: []const u32) !RecordOffsets {
+        const marks = try allocator.alloc(u64, try std.math.divCeil(usize, peak_counts.len, stride));
+        errdefer allocator.free(marks);
+        var offset: u64 = 0;
+        for (marks, 0..) |*mark, index| {
+            mark.* = offset;
+            const counts = peak_counts[index * stride ..];
+            offset = try std.math.add(u64, offset, try recordsLen(counts[0..@min(stride, counts.len)]));
+        }
+        return .{ .peak_counts = peak_counts, .marks = marks, .output_bytes = offset };
+    }
+
+    fn at(self: RecordOffsets, index: usize) !u64 {
+        const mark = index / stride;
+        return std.math.add(u64, self.marks[mark], try recordsLen(self.peak_counts[mark * stride .. index]));
+    }
+
+    fn recordsLen(peak_counts: []const u32) !u64 {
+        var peaks: u64 = 0;
+        for (peak_counts) |count| peaks += count;
+        return binary_reader.recordsLen(peak_counts.len, peaks);
+    }
 };
 
 const ArchiveFileIndex = struct {
     header: FileHeader,
-    order: []u32,
-    blocks: []ArchiveBlock,
-    record_offsets: []u64,
-    output_bytes: u64,
+    file_size: u64,
+    first_block: u64,
+    /// The output index of each stored spectrum.
+    order: []const u32,
+    record_offsets: RecordOffsets,
 
     fn deinit(self: ArchiveFileIndex, allocator: Allocator) void {
         allocator.free(self.order);
-        allocator.free(self.blocks);
-        allocator.free(self.record_offsets);
+        allocator.free(self.record_offsets.peak_counts);
+        allocator.free(self.record_offsets.marks);
     }
 };
 
-fn levelBlockCount(entries: []const binary_reader.DumpEntry, level: u8, block_size: usize) !usize {
+fn levelBlockCount(records: []const binary_reader.RecordShape, level: u8, block_size: usize) !usize {
     var block_count: usize = 0;
     var spectrum_count: usize = 0;
     var total_peaks: usize = 0;
-    for (entries) |entry| {
-        if (entry.ms_level != level) continue;
-        if (try block.blockNeedsFlush(spectrum_count, total_peaks, entry.peak_count, block_size)) {
+    for (records) |record| {
+        if (record.ms_level != level) continue;
+        if (try block.blockNeedsFlush(spectrum_count, total_peaks, record.peak_count, block_size)) {
             block_count = try std.math.add(usize, block_count, 1);
             spectrum_count = 0;
             total_peaks = 0;
         }
         spectrum_count += 1;
-        total_peaks = try std.math.add(usize, total_peaks, entry.peak_count);
+        total_peaks = try std.math.add(usize, total_peaks, record.peak_count);
     }
     if (spectrum_count != 0) block_count = try std.math.add(usize, block_count, 1);
     return block_count;
 }
 
-fn writeOrderPrefix(prefix: []u8, entries: []const binary_reader.DumpEntry) !void {
-    var cursor: usize = header_len;
-    inline for (.{ @as(u8, 1), @as(u8, 2) }) |level| {
-        for (entries, 0..) |entry, original_index| {
-            if (entry.ms_level != level) continue;
-            try writeOrderEntry(prefix[header_len..], (cursor - header_len) / @sizeOf(u32), @intCast(original_index));
-            cursor = try std.math.add(usize, cursor, @sizeOf(u32));
+/// Writes the file header and the global order table, which lists MS1 spectra before MS2 as the
+/// blocks do.
+fn writePrefix(out: *std.Io.Writer, header: FileHeader, records: []const binary_reader.RecordShape) !void {
+    writeHeaderInto(try out.writableArray(header_len), header);
+    for ([_]u8{ 1, 2 }) |level| {
+        for (records, 0..) |record, original_index| {
+            if (record.ms_level == level) try out.writeInt(u32, @intCast(original_index), .little);
         }
     }
-    if (cursor != prefix.len) return error.InvalidOrderTable;
+    try out.flush();
 }
 
 fn encodeBlockToFile(
@@ -754,7 +784,7 @@ fn encodeLevelToFile(
     io: std.Io,
     input: std.Io.File,
     output: std.Io.File,
-    index: binary_reader.DumpIndex,
+    records: []const binary_reader.RecordShape,
     level: u8,
     options: EncodeOptions,
     first_block_index: u32,
@@ -773,22 +803,21 @@ fn encodeLevelToFile(
     var block_count: u32 = 0;
     var used: usize = 0;
     var block_peaks: usize = 0;
-    for (index.entries) |entry| {
-        if (entry.ms_level != level) continue;
-        if (try block.blockNeedsFlush(used, block_peaks, entry.peak_count, block_capacity)) {
+    var next_offset: u64 = 0;
+    for (records) |record| {
+        const offset = next_offset;
+        next_offset = try std.math.add(u64, offset, try binary_reader.recordLen(record.peak_count));
+        if (record.ms_level != level) continue;
+        if (try block.blockNeedsFlush(used, block_peaks, record.peak_count, block_capacity)) {
             try encodeBlockToFile(io, output, &block_arena, block_spectra[0..used], options, try std.math.add(u32, first_block_index, block_count), file_offset);
             block_count = try std.math.add(u32, block_count, 1);
             used = 0;
             block_peaks = 0;
             _ = block_arena.reset(.retain_capacity);
         }
-        block_spectra[used] = try binary_reader.readSpectrumAt(
-            block_arena.allocator(),
-            &reader,
-            entry,
-        );
+        block_spectra[used] = try binary_reader.readSpectrumAt(block_arena.allocator(), &reader, offset, record);
         used += 1;
-        block_peaks = try std.math.add(usize, block_peaks, entry.peak_count);
+        block_peaks = try std.math.add(usize, block_peaks, record.peak_count);
     }
 
     if (used != 0) {
@@ -807,46 +836,43 @@ pub fn encodeDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8, 
     const input = try cwd.openFile(io, input_path, .{});
     defer input.close(io);
 
-    const index = try binary_reader.scanFile(allocator, io, input, MAX_FILE_SPECTRA);
+    var index = try binary_reader.scanFile(allocator, io, input, MAX_FILE_SPECTRA, block.MAX_BLOCK_PEAKS);
     defer index.deinit(allocator);
+    const records = index.records.items;
     const expected_blocks = try std.math.add(
         usize,
-        try levelBlockCount(index.entries, 1, options.block_size),
-        try levelBlockCount(index.entries, 2, options.block_size),
+        try levelBlockCount(records, 1, options.block_size),
+        try levelBlockCount(records, 2, options.block_size),
     );
     if (expected_blocks > MAX_FILE_BLOCKS) return error.FileResourceLimit;
-
-    const order_len = try globalOrderTableLen(@intCast(index.entries.len));
-    const prefix_len = try std.math.add(usize, header_len, order_len);
-    const prefix = try allocator.alloc(u8, prefix_len);
-    defer allocator.free(prefix);
 
     var flags: u32 = flag_has_global_order;
     if (options.block_options.mode == .lossless) flags |= flag_lossless;
     if (index.ms1_count != 0) flags |= flag_contains_ms1;
     if (index.ms2_count != 0) flags |= flag_contains_ms2;
-    writeHeaderInto(prefix[0..header_len], .{
+    const header: FileHeader = .{
         .magic_bytes = magic,
         .version_major = version_major,
         .version_minor = version_minor,
         .flags = flags,
         .block_size = options.block_size,
         .reserved0 = 0,
-        .spectrum_count = @intCast(index.entries.len),
+        .spectrum_count = @intCast(records.len),
         .block_count = @intCast(expected_blocks),
         .total_peaks = index.total_peaks,
-    });
-    try writeOrderPrefix(prefix, index.entries);
+    };
 
     var atomic = try cwd.createFileAtomic(io, output_path, .{ .replace = true });
     defer atomic.deinit(io);
-    try atomic.file.writePositionalAll(io, prefix, 0);
+    var prefix_buffer: [4096]u8 = undefined;
+    var prefix_writer = atomic.file.writer(io, &prefix_buffer);
+    writePrefix(&prefix_writer.interface, header, records) catch |err| return prefix_writer.err orelse err;
     const t1 = monotonicNs(io);
 
-    var file_offset: u64 = prefix.len;
-    const ms1_blocks = try encodeLevelToFile(allocator, io, input, atomic.file, index, 1, options, 0, &file_offset);
+    var file_offset: u64 = header_len + try globalOrderTableLen(header.spectrum_count);
+    const ms1_blocks = try encodeLevelToFile(allocator, io, input, atomic.file, records, 1, options, 0, &file_offset);
     const t2 = monotonicNs(io);
-    const ms2_blocks = try encodeLevelToFile(allocator, io, input, atomic.file, index, 2, options, ms1_blocks, &file_offset);
+    const ms2_blocks = try encodeLevelToFile(allocator, io, input, atomic.file, records, 2, options, ms1_blocks, &file_offset);
     const t3 = monotonicNs(io);
     const actual_blocks = try std.math.add(u32, ms1_blocks, ms2_blocks);
     if (actual_blocks != expected_blocks) return error.BlockCountMismatch;
@@ -879,12 +905,8 @@ pub fn publish(io: std.Io, atomic: *std.Io.File.Atomic) !void {
     atomic.dir.deleteFile(io, &aside) catch {};
 }
 
-fn appendBlockPeakCounts(
-    allocator: Allocator,
-    counts: *std.ArrayList(u32),
-    block_bytes: []const u8,
-    block_header: block.BlockHeader,
-) !void {
+/// Stores a block's peak counts in output order. `order` holds the block's spectra only.
+fn storePeakCounts(block_bytes: []const u8, block_header: block.BlockHeader, order: []const u32, peak_counts: []u32) !void {
     const payload = block_bytes[block.header_len..];
     var offset: usize = 0;
     offset += try block.u32ColumnLen(payload, offset, block_header.spectrum_count, (block_header.flags & block.flag_delta_scan_id) != 0);
@@ -894,19 +916,12 @@ fn appendBlockPeakCounts(
     offset += precursor_len;
     const count_len = try std.math.mul(usize, block_header.spectrum_count, @sizeOf(u32));
     if (payload.len - offset < count_len) return error.UnexpectedEndOfStream;
-    try counts.ensureUnusedCapacity(allocator, block_header.spectrum_count);
-    for (0..block_header.spectrum_count) |idx| {
-        counts.appendAssumeCapacity(readIntLe(u32, payload[offset + idx * @sizeOf(u32) ..][0..@sizeOf(u32)]));
+    for (order, 0..) |original_index, idx| {
+        peak_counts[original_index] = readIntLe(u32, payload[offset + idx * @sizeOf(u32) ..]);
     }
 }
 
-fn readArchiveOrder(
-    allocator: Allocator,
-    io: std.Io,
-    input: std.Io.File,
-    header: FileHeader,
-    order_len: usize,
-) ![]u32 {
+fn readArchiveOrder(allocator: Allocator, io: std.Io, input: std.Io.File, header: FileHeader) ![]u32 {
     const order = try allocator.alloc(u32, header.spectrum_count);
     errdefer allocator.free(order);
     if ((header.flags & flag_has_global_order) == 0) {
@@ -914,11 +929,25 @@ fn readArchiveOrder(
         return order;
     }
 
-    const raw = try allocator.alloc(u8, order_len);
-    defer allocator.free(raw);
+    // Each entry is decoded in place.
+    const raw = std.mem.sliceAsBytes(order);
     try binary_reader.readExactAt(input, io, raw, header_len);
     try decodeOrderTable(allocator, raw, order);
     return order;
+}
+
+/// Reads the block at `offset` once its header has passed the checks that bound its length.
+fn readArchiveBlock(scratch: Allocator, io: std.Io, input: std.Io.File, header: FileHeader, offset: u64, file_size: u64) ![]u8 {
+    if (offset > file_size or file_size - offset < block.header_len) return error.UnexpectedEndOfStream;
+    var block_header_bytes: [block.header_len]u8 = undefined;
+    try binary_reader.readExactAt(input, io, &block_header_bytes, offset);
+    const block_header = try block.parseHeader(&block_header_bytes);
+    try validateBlockForFile(header, block_header);
+    const total_bytes = try std.math.add(u64, block.header_len, block_header.payload_bytes);
+    if (total_bytes > file_size - offset) return error.UnexpectedEndOfStream;
+    const bytes = try scratch.alloc(u8, std.math.cast(usize, total_bytes) orelse return error.Overflow);
+    try binary_reader.readExactAt(input, io, bytes, offset);
+    return bytes;
 }
 
 fn scanArchiveFile(allocator: Allocator, io: std.Io, input: std.Io.File) !ArchiveFileIndex {
@@ -931,65 +960,41 @@ fn scanArchiveFile(allocator: Allocator, io: std.Io, input: std.Io.File) !Archiv
         try globalOrderTableLen(header.spectrum_count)
     else
         0;
-    var offset = try std.math.add(u64, header_len, order_len);
-    if (offset > file_size) return error.UnexpectedEndOfStream;
+    const first_block = try std.math.add(u64, header_len, order_len);
+    if (first_block > file_size) return error.UnexpectedEndOfStream;
     const minimum_block_bytes = try std.math.mul(u64, header.block_count, block.header_len);
-    if (file_size - offset < minimum_block_bytes) return error.UnexpectedEndOfStream;
+    if (file_size - first_block < minimum_block_bytes) return error.UnexpectedEndOfStream;
 
-    var blocks: std.ArrayList(ArchiveBlock) = .empty;
-    errdefer blocks.deinit(allocator);
-    try blocks.ensureTotalCapacityPrecise(allocator, header.block_count);
-    var peak_counts: std.ArrayList(u32) = .empty;
-    defer peak_counts.deinit(allocator);
-    try peak_counts.ensureTotalCapacityPrecise(allocator, header.spectrum_count);
+    const order = try readArchiveOrder(allocator, io, input, header);
+    errdefer allocator.free(order);
+    const peak_counts = try allocator.alloc(u32, order.len);
+    errdefer allocator.free(peak_counts);
     var scan_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scan_arena.deinit();
 
     var tally: BlockTally = .{ .header = header };
+    var offset = first_block;
+    var file_index: usize = 0;
     for (0..header.block_count) |_| {
-        if (offset > file_size or file_size - offset < block.header_len) return error.UnexpectedEndOfStream;
-        var block_header_bytes: [block.header_len]u8 = undefined;
-        try binary_reader.readExactAt(input, io, &block_header_bytes, offset);
-        const block_header = try block.parseHeader(&block_header_bytes);
-        try validateBlockForFile(header, block_header);
-        const total_bytes = try std.math.add(u64, block.header_len, block_header.payload_bytes);
-        if (total_bytes > file_size - offset) return error.UnexpectedEndOfStream;
-        if (total_bytes > std.math.maxInt(usize)) return error.Overflow;
-
-        const bytes = try scan_arena.allocator().alloc(u8, @intCast(total_bytes));
-        try binary_reader.readExactAt(input, io, bytes, offset);
+        const bytes = try readArchiveBlock(scan_arena.allocator(), io, input, header, offset, file_size);
         try block.verifyBlockChecksum(bytes);
         _ = try block.inspectBlockByteBreakdown(bytes);
+        const block_header = try block.parseHeader(bytes);
         try tally.add(block_header);
-        try appendBlockPeakCounts(allocator, &peak_counts, bytes, block_header);
-        try blocks.append(allocator, .{ .offset = offset, .total_bytes = total_bytes });
-        offset = try std.math.add(u64, offset, total_bytes);
+        try storePeakCounts(bytes, block_header, order[file_index..][0..block_header.spectrum_count], peak_counts);
+        file_index += block_header.spectrum_count;
+        offset += bytes.len;
         _ = scan_arena.reset(.retain_capacity);
     }
     if (offset != file_size) return error.TrailingFileData;
     try tally.finish();
 
-    const order = try readArchiveOrder(allocator, io, input, header, order_len);
-    errdefer allocator.free(order);
-    if (peak_counts.items.len != order.len) return error.SpectrumCountMismatch;
-
-    const record_offsets = try allocator.alloc(u64, order.len);
-    errdefer allocator.free(record_offsets);
-    for (peak_counts.items, 0..) |peak_count, file_index| {
-        record_offsets[order[file_index]] = try binary_reader.recordLen(peak_count);
-    }
-    var output_bytes: u64 = 0;
-    for (record_offsets) |*record_offset| {
-        const record_len = record_offset.*;
-        record_offset.* = output_bytes;
-        output_bytes = try std.math.add(u64, output_bytes, record_len);
-    }
     return .{
         .header = header,
+        .file_size = file_size,
+        .first_block = first_block,
         .order = order,
-        .blocks = try blocks.toOwnedSlice(allocator),
-        .record_offsets = record_offsets,
-        .output_bytes = output_bytes,
+        .record_offsets = try .init(allocator, peak_counts),
     };
 }
 
@@ -1003,16 +1008,16 @@ pub fn decodeToDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8
 
     var atomic = try cwd.createFileAtomic(io, output_path, .{ .replace = true });
     defer atomic.deinit(io);
-    try atomic.file.setLength(io, index.output_bytes);
+    try atomic.file.setLength(io, index.record_offsets.output_bytes);
     const t1 = monotonicNs(io);
 
     var block_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer block_arena.deinit();
+    var offset = index.first_block;
     var file_index: usize = 0;
-    for (index.blocks) |entry| {
-        if (entry.total_bytes > std.math.maxInt(usize)) return error.Overflow;
-        const block_bytes = try block_arena.allocator().alloc(u8, @intCast(entry.total_bytes));
-        try binary_reader.readExactAt(input, io, block_bytes, entry.offset);
+    for (0..index.header.block_count) |_| {
+        const block_bytes = try readArchiveBlock(block_arena.allocator(), io, input, index.header, offset, index.file_size);
+        offset += block_bytes.len;
         const decoded = try block.decodeBlockWithScratch(
             block_arena.allocator(),
             block_arena.allocator(),
@@ -1020,7 +1025,8 @@ pub fn decodeToDumpFile(io: std.Io, allocator: Allocator, input_path: []const u8
         );
         for (decoded) |spectrum| {
             if (file_index >= index.order.len) return error.SpectrumCountMismatch;
-            try binary_reader.writeSpectrumAt(block_arena.allocator(), io, atomic.file, spectrum, index.record_offsets[index.order[file_index]]);
+            const record_offset = try index.record_offsets.at(index.order[file_index]);
+            try binary_reader.writeSpectrumAt(block_arena.allocator(), io, atomic.file, spectrum, record_offset);
             file_index += 1;
         }
         _ = block_arena.reset(.retain_capacity);

@@ -158,13 +158,12 @@ test "binary dump writer rejects mismatched peak arrays" {
     );
 }
 
-test "[failure] - [dump V1 index]: stops at the caller spectrum limit" {
-    var empty_mz: [0]f64 = .{};
-    var empty_intensity: [0]f32 = .{};
+test "[failure] - [dump V1 index]: rejects limits passed and records that changed" {
+    var mz = [_]f64{ 100.0, 200.0 };
+    var intensity = [_]f32{ 1.0, 2.0 };
     const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &empty_mz, .intensity = &empty_intensity },
-        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &empty_mz, .intensity = &empty_intensity },
-        .{ .scan_id = 3, .rt_seconds = 3.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &empty_mz, .intensity = &empty_intensity },
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
+        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz[0..1], .intensity = intensity[0..1] },
     };
     const dump = try binary_reader.writeDumpAlloc(std.testing.allocator, &spectra);
     defer std.testing.allocator.free(dump);
@@ -175,10 +174,27 @@ test "[failure] - [dump V1 index]: stops at the caller spectrum limit" {
     defer input.close(std.testing.io);
     try input.writePositionalAll(std.testing.io, dump, 0);
 
-    try std.testing.expectError(
-        error.FileResourceLimit,
-        binary_reader.scanFile(std.testing.allocator, std.testing.io, input, 2),
-    );
+    try std.testing.expectError(error.FileResourceLimit, binary_reader.scanFile(std.testing.allocator, std.testing.io, input, 1, 2));
+    try std.testing.expectError(error.BlockResourceLimit, binary_reader.scanFile(std.testing.allocator, std.testing.io, input, 2, 1));
+
+    var index = try binary_reader.scanFile(std.testing.allocator, std.testing.io, input, 2, 2);
+    defer index.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(binary_reader.RecordShape, &.{
+        .{ .peak_count = 2, .ms_level = 1 },
+        .{ .peak_count = 1, .ms_level = 2 },
+    }, index.records.items);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [16]u8 = undefined;
+    var reader = input.reader(std.testing.io, &buffer);
+    const second_offset = try binary_reader.recordLen(2);
+    const second = try binary_reader.readSpectrumAt(arena.allocator(), &reader, second_offset, index.records.items[1]);
+    try std.testing.expectEqual(@as(u32, 2), second.scan_id);
+    try std.testing.expectEqualSlices(f64, mz[0..1], second.mz);
+    for ([_]binary_reader.RecordShape{ .{ .peak_count = 2, .ms_level = 2 }, .{ .peak_count = 1, .ms_level = 1 } }) |other| {
+        try std.testing.expectError(error.InputChanged, binary_reader.readSpectrumAt(arena.allocator(), &reader, second_offset, other));
+    }
 }
 
 test "[failure] - [Dump V1 reserved bytes]: rejects nonzero record padding" {
@@ -213,7 +229,7 @@ test "[failure] - [Dump V1 reserved bytes]: rejects nonzero record padding" {
     try input.writePositionalAll(std.testing.io, bad_second_padding, 0);
     try std.testing.expectError(
         error.NonzeroReserved,
-        binary_reader.scanFile(std.testing.allocator, std.testing.io, input, 1),
+        binary_reader.scanFile(std.testing.allocator, std.testing.io, input, 1, 1),
     );
 }
 

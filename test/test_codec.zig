@@ -1037,6 +1037,33 @@ test "[integration] - [.mzarc reader]: accepts archives without a global order t
     try std.testing.expectEqualSlices(u8, expected_dump, actual_dump);
 }
 
+test "[integration] - [codec file path]: places spectra by a scrambled order table" {
+    var corpus = try makeSyntheticCorpus(std.testing.allocator, 200);
+    defer corpus.deinit();
+    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, corpus.spectra, .{});
+    defer std.testing.allocator.free(encoded);
+    // The reader accepts any permutation. 77 and 200 share no factor, so this one is complete.
+    for (0..corpus.spectra.len) |file_index| {
+        const original: u32 = @intCast((file_index * 77 + 5) % corpus.spectra.len);
+        std.mem.writeInt(u32, encoded[codec.header_len + file_index * @sizeOf(u32) ..][0..@sizeOf(u32)], original, .little);
+    }
+
+    const spectra = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{});
+    defer binary_reader.freeSpectra(std.testing.allocator, spectra);
+    const expected = try binary_reader.writeDumpAlloc(std.testing.allocator, spectra);
+    defer std.testing.allocator.free(expected);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzarc", .data = encoded });
+    const input_path = try tmpPath(std.testing.allocator, &tmp, "input.mzarc");
+    defer std.testing.allocator.free(input_path);
+    const output_path = try tmpPath(std.testing.allocator, &tmp, "output.bin");
+    defer std.testing.allocator.free(output_path);
+    try codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{});
+    try expectFileContents(output_path, expected);
+}
+
 test "[integration] - [codec file path]: rejects hostile input and preserves destinations" {
     var corpus = try makeSyntheticCorpus(std.testing.allocator, 8);
     defer corpus.deinit();
