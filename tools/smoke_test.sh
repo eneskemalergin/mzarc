@@ -391,6 +391,14 @@ check_rejections() {
         "$mzarc" dump-inspect "$scratch/short.bin"
     expect_rejection 'inspect truncated archive' '' 'UnexpectedEndOfStream' \
         "$mzarc" inspect "$scratch/short.mzarc"
+    # Byte 56 is in the first block's header, after the file header and four order entries: the
+    # m/z scale of a lossy block, which the payload says nothing about.
+    "$mzarc" encode "$mzml_expected" -o "$scratch/header.mzarc" --lossy >/dev/null
+    printf '\041' | dd of="$scratch/header.mzarc" bs=1 seek=56 conv=notrunc 2>/dev/null
+    expect_rejection 'inspect rejects a changed block header' '' 'error: ChecksumMismatch' \
+        "$mzarc" inspect "$scratch/header.mzarc"
+    expect_rejection 'decode rejects a changed block header' '' 'error: ChecksumMismatch' \
+        "$mzarc" decode "$scratch/header.mzarc" -o "$scratch/rejected.bin"
     # Every argument must be one the command reads, given once, so none changes the output silently.
     expect_rejection 'encode rejects an unknown option' '' 'unexpected argument --lossyy' \
         "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" --lossyy
@@ -402,7 +410,7 @@ check_rejections() {
         "$mzarc" inspect "$scratch/fixture.mzarc" --json --blocks
     expect_rejection 'validate-adversarial rejects a directory without dumps' 'FAIL no .bin files*' 'ValidationFailed' \
         "$mzarc" validate-adversarial "$repo_root/src"
-    if [[ -e $scratch/rejected.mzarc || -e $scratch/other.mzarc ]]; then
+    if [[ -e $scratch/rejected.mzarc || -e $scratch/other.mzarc || -e $scratch/rejected.bin ]]; then
         echo "FAIL a rejected command wrote an output" >&2
         return 1
     fi

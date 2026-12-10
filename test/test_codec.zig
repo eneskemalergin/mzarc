@@ -16,7 +16,7 @@ const KNOWN_MZARC = [_]u8{
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f,
     0x3f, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
-    0xe6, 0x91, 0xc5, 0xc1, 0x00, 0x01, 0x00, 0x00,
+    0x5b, 0x70, 0x13, 0xa3, 0x00, 0x01, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -28,6 +28,14 @@ const KNOWN_MZARC = [_]u8{
 };
 
 const KNOWN_MZARC_FUZZ_CORPUS = [_]u8{ @intCast(KNOWN_MZARC.len), 0x00, 0x00, 0x00 } ++ KNOWN_MZARC;
+
+/// Stores the checksum an edited block needs: over the header before it, then the payload.
+fn resealBlock(block_bytes: []u8) void {
+    var checksum: std.hash.crc.Crc32 = .init();
+    checksum.update(block_bytes[0..36]);
+    checksum.update(block_bytes[block.header_len..]);
+    std.mem.writeInt(u32, block_bytes[36..40], checksum.final(), .little);
+}
 
 fn tmpPath(allocator: std.mem.Allocator, tmp: *const std.testing.TmpDir, name: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], name });
@@ -525,6 +533,19 @@ test "[failure] - [.mzarc inspector]: verifies block checksums" {
     );
 }
 
+test "[failure] - [.mzarc reader]: names an archive sealed without its block headers" {
+    // Releases up to 0.5.0 stored the checksum of the payload alone.
+    var archive = KNOWN_MZARC;
+    const known_block = archive[codec.header_len + @sizeOf(u32) ..];
+    @memcpy(known_block[36..40], &[_]u8{ 0xe6, 0x91, 0xc5, 0xc1 });
+
+    try std.testing.expectError(error.ArchiveFromEarlierVersion, codec.inspectAlloc(std.testing.allocator, &archive));
+    try std.testing.expectError(error.ArchiveFromEarlierVersion, block.verifyBlockChecksum(known_block));
+
+    known_block[block.header_len] ^= 1;
+    try std.testing.expectError(error.ChecksumMismatch, codec.inspectAlloc(std.testing.allocator, &archive));
+}
+
 test "[failure] - [.mzarc inspector]: rejects malformed encoded values" {
     var mz = [_]f64{100.0};
     var intensity = [_]f32{1.0};
@@ -543,13 +564,7 @@ test "[failure] - [.mzarc inspector]: rejects malformed encoded values" {
     const scan_payload_offset = block_offset + block.header_len + 1 + @sizeOf(u64) + @sizeOf(u32);
     try std.testing.expectEqual(@as(u8, 1), corrupted[block_offset + block.header_len]);
     corrupted[scan_payload_offset] |= 0b1000_0000;
-    const payload = corrupted[block_offset + block.header_len ..];
-    std.mem.writeInt(
-        u32,
-        corrupted[block_offset + 36 ..][0..@sizeOf(u32)],
-        std.hash.crc.Crc32.hash(payload),
-        .little,
-    );
+    resealBlock(corrupted[block_offset..]);
 
     try std.testing.expectError(
         error.NonzeroPadding,
@@ -1151,13 +1166,7 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
         breakdown.rt_bytes + breakdown.precursor_bytes + breakdown.peak_count_bytes;
     const first_mz_offset = mz_section_offset + @sizeOf(u64) + @sizeOf(u32) + @sizeOf(u32) + 1;
     std.mem.writeInt(u32, late_failure[first_mz_offset..][0..@sizeOf(u32)], @bitCast(@as(f32, -0.0)), .little);
-    const payload = late_failure[known_block_offset + block.header_len ..];
-    std.mem.writeInt(
-        u32,
-        late_failure[known_block_offset + 36 ..][0..@sizeOf(u32)],
-        std.hash.crc.Crc32.hash(payload),
-        .little,
-    );
+    resealBlock(known_block);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.bin", .data = late_failure });
     try std.testing.expectError(
         error.InvalidMz,

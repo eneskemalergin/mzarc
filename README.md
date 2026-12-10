@@ -134,9 +134,9 @@ Format 1.0 defines Dump V1, its numeric transforms, every stored field, and the 
 
 Lossless mode returns every accepted Dump V1 field with the same bits, including each supported f64 m/z value. Lossy m/z uses a nominal half-step of 0.000001 Da at the default scale, plus normal f64 operation rounding. The validator recomputes that transform and requires the decoded f64 bits to match. Intensity error is checked in `log1p` space; its format-wide limit depends on `--intensity-quant` and is about 0.5430% on `1 + intensity` at the default 16,384 levels. A custom validation level must match the value used for encoding.
 
-Format 1.0 is not use-ready yet. Development archives may need regeneration, and compatibility with earlier development layouts is not promised.
+Format 1.0 is not use-ready yet. Development archives may need regeneration, and compatibility with earlier development layouts is not promised. A Dump V1 archive written by version 0.5.0 or earlier is refused with `ArchiveFromEarlierVersion`; encode the dump again. Archives of mzML documents still decode.
 
-Block checksums use CRC-32/ISO-HDLC from wthecksum `crc32`, a Zig library by the same author, vendored in `vendor/crc32` until its own repository is published. It selects PCLMUL or VEX PCLMUL on x86-64 and the CRC32 or PMULL instructions on AArch64 at run time, and keeps a portable table path. The CI workflow runs the Debug and ReleaseFast gates on Ubuntu (x86-64) and macOS (Apple Silicon). Windows and Linux on Arm are not supported claims.
+Each block of a Dump V1 archive carries a CRC-32/ISO-HDLC checksum over its header and payload, so a damaged block is refused instead of decoding to other values. The checksum comes from wthecksum `crc32`, a Zig library by the same author, vendored in `vendor/crc32` until its own repository is published. It selects PCLMUL or VEX PCLMUL on x86-64 and the CRC32 or PMULL instructions on AArch64 at run time, and keeps a portable table path. The CI workflow runs the Debug and ReleaseFast gates on Ubuntu (x86-64) and macOS (Apple Silicon). Windows and Linux on Arm are not supported claims.
 
 ## Development
 

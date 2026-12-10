@@ -4,6 +4,7 @@ const std = @import("std");
 const binary_reader = @import("binary_reader");
 const bitpack = @import("bitpack");
 const rans = @import("rans");
+const crc32 = @import("crc32");
 
 pub const Allocator = std.mem.Allocator;
 
@@ -125,6 +126,8 @@ pub const flag_delta_rt: u8 = 0b0010_0000;
 pub const flag_rans_mz: u8 = 0b0100_0000;
 pub const flag_rans_intensity: u8 = 0b1000_0000;
 pub const header_len = 40;
+/// Where the header keeps the block's checksum, its last field.
+pub const checksum_offset = 36;
 pub const MAX_BLOCK_SPECTRA: usize = 128;
 pub const MAX_BLOCK_PEAKS: usize = 524_288;
 
@@ -331,6 +334,11 @@ pub fn u32ColumnLen(payload: []const u8, offset: usize, count: usize, delta: boo
     const len = column_header_len + @as(usize, pack_len);
     if (payload.len - offset < len) return error.UnexpectedEndOfStream;
     return len;
+}
+
+/// The checksum of a complete block: over the header up to the checksum field, then the payload.
+pub fn blockChecksum(block_bytes: []const u8) u32 {
+    return crc32.update(crc32.hash(block_bytes[0..checksum_offset]), block_bytes[header_len..]);
 }
 
 /// A block whose header passed the resource checks and whose length matches its header.

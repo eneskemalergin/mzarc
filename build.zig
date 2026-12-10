@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "binary_reader", .module = binary_reader_module },
             .{ .name = "bitpack", .module = bitpack_module },
             .{ .name = "rans", .module = rans_module },
+            .{ .name = "crc32", .module = crc32_module },
         },
     });
     const block_encode_module = b.createModule(.{
@@ -54,7 +55,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "binary_reader", .module = binary_reader_module },
             .{ .name = "quantize", .module = quantize_module },
             .{ .name = "bitpack", .module = bitpack_module },
-            .{ .name = "crc32", .module = crc32_module },
         },
     });
     const block_decode_module = b.createModule(.{

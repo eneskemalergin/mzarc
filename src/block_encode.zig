@@ -7,7 +7,6 @@ const binary_reader = @import("binary_reader");
 const quantize = @import("quantize");
 const bitpack = @import("bitpack");
 const common = @import("block_common");
-const crc32 = @import("crc32");
 
 const Allocator = std.mem.Allocator;
 
@@ -587,13 +586,15 @@ pub fn encodeBlockDetailed(allocator: Allocator, scratch: Allocator, spectra: []
         .rt_max = rt_max,
         .payload_bytes = @intCast(payload.items.len),
         .decompressed_bytes = @intCast(decompressed_bytes),
-        .checksum = crc32.hash(payload.items),
+        .checksum = 0,
     };
 
     var block: std.ArrayList(u8) = .empty;
     errdefer block.deinit(allocator);
     try writeHeader(&block, allocator, header);
     try block.appendSlice(allocator, payload.items);
+    // The checksum covers the finished header too, so it is stored last.
+    std.mem.writeInt(u32, block.items[common.checksum_offset..common.header_len], common.blockChecksum(block.items), .little);
     stats.payload_bytes = payload.items.len;
 
     return .{

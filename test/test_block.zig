@@ -47,10 +47,12 @@ fn intensitySectionOffset(encoded: []const u8) !usize {
         bytes.mz_metadata_bytes + bytes.mz_payload_bytes;
 }
 
-fn resealBlockPayload(encoded: []u8) !void {
-    const header = try block.parseHeader(encoded);
-    const payload = encoded[block.header_len .. block.header_len + header.payload_bytes];
-    std.mem.writeInt(u32, encoded[36..40], std.hash.crc.Crc32.hash(payload), .little);
+/// Stores the checksum an edited block needs: over the header before it, then the payload.
+fn resealBlock(encoded: []u8) void {
+    var checksum: std.hash.crc.Crc32 = .init();
+    checksum.update(encoded[0..36]);
+    checksum.update(encoded[block.header_len..]);
+    std.mem.writeInt(u32, encoded[36..40], checksum.final(), .little);
 }
 
 fn validLosslessHeader() block.BlockHeader {
@@ -301,22 +303,47 @@ test "[failure] - [lossless m/z]: rejects values outside the exact domain" {
     }
 }
 
-test "block decode rejects checksum corruption" {
+test "[failure] - [block checksum]: rejects a changed header or payload byte" {
     var mz = [_]f64{ 700.00000125, 700.00000375 };
     var intensity = [_]f32{ 8.0, 9.0 };
-
     const spectra = [_]binary_reader.RawSpectrum{
         .{ .scan_id = 77, .rt_seconds = 7.7, .ms_level = 2, .precursor_mz = 777.7, .mz = mz[0..], .intensity = intensity[0..] },
     };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
+    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
     defer std.testing.allocator.free(encoded);
 
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-    corrupted[block.header_len] ^= 0x01;
+    // The m/z scale, the level count, and both halves of the intensity scale: other values pass
+    // every other check and decode to other peaks. The last case is the first payload byte.
+    for ([_]usize{ 8, 12, 14, 18, block.header_len }) |at| {
+        encoded[at] ^= 0x01;
+        defer encoded[at] ^= 0x01;
+        try std.testing.expectError(error.ChecksumMismatch, block.decodeBlock(std.testing.allocator, encoded));
+        try std.testing.expectError(error.ChecksumMismatch, block.verifyBlockChecksum(encoded));
+    }
+}
 
-    try std.testing.expectError(error.ChecksumMismatch, block.decodeBlock(std.testing.allocator, corrupted));
+test "[property] - [block header]: rejects every flipped bit in both modes" {
+    var mz = [_]f64{ 100.25, 101.5, 103.0 };
+    var intensity = [_]f32{ 1.0, 250.0, 9000.0 };
+    const spectra = [_]binary_reader.RawSpectrum{
+        .{ .scan_id = 5, .rt_seconds = 1.5, .ms_level = 1, .precursor_mz = 0.0, .mz = mz[0..], .intensity = intensity[0..] },
+        .{ .scan_id = 7, .rt_seconds = 2.5, .ms_level = 1, .precursor_mz = 0.0, .mz = mz[0..2], .intensity = intensity[0..2] },
+    };
+
+    for ([_]block.EncodeOptions{ .{ .mode = .lossless }, .{ .mode = .lossy } }) |options| {
+        const encoded = try block.encodeBlock(std.testing.allocator, &spectra, options);
+        defer std.testing.allocator.free(encoded);
+
+        for (0..8 * block.header_len) |bit| {
+            const mask = @as(u8, 1) << @intCast(bit % 8);
+            encoded[bit / 8] ^= mask;
+            defer encoded[bit / 8] ^= mask;
+            const decoded = block.decodeBlock(std.testing.allocator, encoded) catch continue;
+            binary_reader.freeSpectra(std.testing.allocator, decoded);
+            std.debug.print("a {t} block decodes with header bit {} flipped\n", .{ options.mode, bit });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "[failure] - [block peak counts]: rejects totals that disagree with the payload" {
@@ -339,6 +366,7 @@ test "[failure] - [block peak counts]: rejects totals that disagree with the pay
         @intCast(try block.logicalBlockBytes(1, 3)),
         .little,
     );
+    resealBlock(corrupted);
 
     try std.testing.expectError(error.InvalidPeakCount, block.decodeBlock(std.testing.allocator, corrupted));
 }
@@ -361,8 +389,7 @@ test "block decode rejects trailing payload bytes" {
 
     const new_payload_len = (encoded.len - block.header_len) + 1;
     std.mem.writeInt(u32, extended[28..32], @intCast(new_payload_len), .little);
-    const new_checksum = std.hash.crc.Crc32.hash(extended[block.header_len..]);
-    std.mem.writeInt(u32, extended[36..40], new_checksum, .little);
+    resealBlock(extended);
 
     try std.testing.expectError(error.TrailingBlockPayload, block.decodeBlock(std.testing.allocator, extended));
 }
@@ -823,9 +850,7 @@ test "[failure] - [scan ID decode]: rejects a delta base above u32" {
     // The packed scan-ID base starts at payload[1].
     const overflow_base: u64 = @as(u64, std.math.maxInt(u32)) + 1;
     std.mem.writeInt(u64, corrupted[block.header_len + 1 ..][0..8], overflow_base, .little);
-    // CRC covers the payload only; re-seal so the checksum does not fire first.
-    const new_checksum = std.hash.crc.Crc32.hash(corrupted[block.header_len .. block.header_len + header.payload_bytes]);
-    std.mem.writeInt(u32, corrupted[36..40], new_checksum, .little);
+    resealBlock(corrupted);
 
     try std.testing.expectError(error.Overflow, block.decodeBlock(std.testing.allocator, corrupted));
 }
@@ -842,7 +867,7 @@ test "decodeBlock rejects mz bit_width above 64" {
 
     const corrupted = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(corrupted);
-    // mz_bit_width is header byte 16; checksum covers payload only.
+    // mz_bit_width is header byte 16; the header's own checks come before the checksum.
     corrupted[16] = 65;
 
     try std.testing.expectError(error.InvalidBitWidth, block.decodeBlock(std.testing.allocator, corrupted));
@@ -963,8 +988,7 @@ test "decodeBlock rejects first_count mismatch on first-peak-split layout" {
     // payload: raw scan(8) + raw rt(8) + precursor(16) + peaks(8) + mz_base(8) + mz_len(4) + first_count
     const first_count_off = block.header_len + 8 + 8 + 16 + 8 + 8 + 4;
     std.mem.writeInt(u32, corrupted[first_count_off .. first_count_off + 4][0..4], 1, .little);
-    const new_crc = std.hash.Crc32.hash(corrupted[block.header_len .. block.header_len + header.payload_bytes]);
-    std.mem.writeInt(u32, corrupted[36..40], new_crc, .little);
+    resealBlock(corrupted);
 
     try std.testing.expectError(error.InvalidFirstCount, block.decodeBlock(std.testing.allocator, corrupted));
 }
@@ -997,7 +1021,7 @@ test "[failure] - [exact f64 m/z]: rejects malformed per-spectrum FOR metadata" 
     const bad_count = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_count);
     std.mem.writeInt(u32, bad_count[group_count_offset..][0..@sizeOf(u32)], 2, .little);
-    try resealBlockPayload(bad_count);
+    resealBlock(bad_count);
     try std.testing.expectError(
         error.InvalidMzPayload,
         block.decodeBlock(std.testing.allocator, bad_count),
@@ -1006,7 +1030,7 @@ test "[failure] - [exact f64 m/z]: rejects malformed per-spectrum FOR metadata" 
     const bad_width = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_width);
     bad_width[group_count_offset + @sizeOf(u32)] = 65;
-    try resealBlockPayload(bad_width);
+    resealBlock(bad_width);
     try std.testing.expectError(
         error.InvalidBitWidth,
         block.decodeBlock(std.testing.allocator, bad_width),
@@ -1020,7 +1044,7 @@ test "[failure] - [exact f64 m/z]: rejects malformed per-spectrum FOR metadata" 
         std.math.maxInt(u64),
         .little,
     );
-    try resealBlockPayload(bad_base);
+    resealBlock(bad_base);
     try std.testing.expectError(
         error.Overflow,
         block.decodeBlock(std.testing.allocator, bad_base),
@@ -1040,7 +1064,7 @@ test "[failure] - [exact f64 m/z]: rejects malformed per-spectrum FOR metadata" 
         mz_length - 1,
         .little,
     );
-    try resealBlockPayload(bad_length);
+    resealBlock(bad_length);
     try std.testing.expectError(
         error.InvalidMzPayload,
         block.decodeBlock(std.testing.allocator, bad_length),
@@ -1135,7 +1159,7 @@ test "[failure] - [lossless intensity]: rejects malformed exponent payloads" {
     const invalid_width = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(invalid_width);
     invalid_width[intensity_offset] = 65;
-    try resealBlockPayload(invalid_width);
+    resealBlock(invalid_width);
     try std.testing.expectError(
         error.InvalidBitWidth,
         block.decodeBlock(std.testing.allocator, invalid_width),
@@ -1144,7 +1168,7 @@ test "[failure] - [lossless intensity]: rejects malformed exponent payloads" {
     const short_packed = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(short_packed);
     std.mem.writeInt(u32, short_packed[intensity_offset + 9 ..][0..4], 0, .little);
-    try resealBlockPayload(short_packed);
+    resealBlock(short_packed);
     try std.testing.expectError(
         error.UnexpectedEndOfStream,
         block.decodeBlock(std.testing.allocator, short_packed),
@@ -1154,7 +1178,7 @@ test "[failure] - [lossless intensity]: rejects malformed exponent payloads" {
     defer std.testing.allocator.free(overflow);
     std.mem.writeInt(u64, overflow[intensity_offset + 1 ..][0..8], std.math.maxInt(u64), .little);
     overflow[intensity_offset + 13] |= 1;
-    try resealBlockPayload(overflow);
+    resealBlock(overflow);
     try std.testing.expectError(
         error.IntensityOverflow,
         block.decodeBlock(std.testing.allocator, overflow),
@@ -1222,6 +1246,7 @@ test "[failure] - [empty rANS streams]: rejects flags without encoded bytes" {
     const bad_mz = try std.testing.allocator.dupe(u8, lossless);
     defer std.testing.allocator.free(bad_mz);
     bad_mz[3] |= block.flag_rans_mz;
+    resealBlock(bad_mz);
     try std.testing.expectError(
         error.InvalidMzPayload,
         block.decodeBlock(std.testing.allocator, bad_mz),
@@ -1266,6 +1291,7 @@ test "[failure] - [block RT bounds]: rejects values that disagree with metadata"
     const corrupted = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(corrupted);
     std.mem.writeInt(u32, corrupted[20..24], @bitCast(@as(f32, 1.0)), .little);
+    resealBlock(corrupted);
     try std.testing.expectError(
         error.RtBoundsMismatch,
         block.decodeBlock(std.testing.allocator, corrupted),

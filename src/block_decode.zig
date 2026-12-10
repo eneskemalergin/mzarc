@@ -288,9 +288,17 @@ fn decodeMzFirstPeakSplit(
     }
 }
 
+/// Checks the bytes of a parsed block against the checksum in its header.
+fn checkBlockChecksum(block_bytes: []const u8, block: common.ParsedBlock) !void {
+    if (common.blockChecksum(block_bytes) == block.header.checksum) return;
+    // Releases up to 0.5.0 left the header out of the checksum. Such a block may be intact, but
+    // damage to its header would go unnoticed.
+    if (crc32.hash(block.payload) == block.header.checksum) return error.ArchiveFromEarlierVersion;
+    return error.ChecksumMismatch;
+}
+
 pub fn verifyBlockChecksum(block_bytes: []const u8) !void {
-    const block = try common.parseBlock(block_bytes);
-    if (crc32.hash(block.payload) != block.header.checksum) return error.ChecksumMismatch;
+    try checkBlockChecksum(block_bytes, try common.parseBlock(block_bytes));
 }
 
 pub fn decodeBlock(allocator: Allocator, block_bytes: []const u8) ![]binary_reader.RawSpectrum {
@@ -304,7 +312,7 @@ pub fn decodeBlockWithScratch(allocator: Allocator, scratch: Allocator, block_by
     const block = try common.parseBlock(block_bytes);
     const header = block.header;
     const payload = block.payload;
-    if (crc32.hash(payload) != header.checksum) return error.ChecksumMismatch;
+    try checkBlockChecksum(block_bytes, block);
 
     const tmp = scratch;
     const spectrum_count = header.spectrum_count;
