@@ -244,6 +244,9 @@ pub fn validateBlockHeaderResources(header: BlockHeader) !void {
             return error.InvalidBlockHeader;
         }
         if (header.intensity_bit_width > 16) return error.InvalidBitWidth;
+        if (header.total_peaks == 0 and (intensity_log_scale_bits != 0 or header.intensity_bit_width != 0)) {
+            return error.InvalidBlockHeader;
+        }
     }
 
     if (header.total_peaks == 0 and (header.flags & flag_rans_intensity) != 0) {

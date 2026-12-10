@@ -12,6 +12,11 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
   - The checksum of each block covers the block's header as well as its payload. In a lossy archive, one damaged byte in the header's m/z scale, level count, or intensity scale used to decode to other values without an error. Sizes and decoded values do not change.
   - Archives written by 0.5.0 and earlier must be encoded again: `decode` and `inspect` refuse them by name (`ArchiveFromEarlierVersion`). Those versions refuse archives written by this one (`ChecksumMismatch`). Archives of mzML documents are not affected.
 
+### Fixed
+
+- **Dump V1 archives:**
+  - Refuse a lossy block without peaks whose intensity scale, width, or base is not zero. `encode` always writes zeros there.
+
 ## [0.5.0] - 2026-12-05
 
 This release gives exact mzML archives a new codec: a stream of blocks that splits the document's text, numbers, and arrays and codes each with what suits it, in one pass with memory bounded by the block size. On 19 test documents its archives are smaller than every gzip, zstd, and xz setting tried. It also moves to zmz 0.2.0 with zipir 0.5.0, adopts mzArc's logo, and measures every benchmark method from the mzML file. Exact archives written by earlier versions still decode; Dump V1 and its archives are unchanged.

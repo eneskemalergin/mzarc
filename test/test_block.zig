@@ -1229,6 +1229,30 @@ test "[failure] - [block header fields]: rejects invalid mode combinations" {
     try std.testing.expectError(error.InvalidBlockHeader, block.validateBlockHeaderResources(header));
 }
 
+test "[failure] - [lossy block without peaks]: rejects values in its unused intensity fields" {
+    const spectra = [_]binary_reader.RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &.{}, .intensity = &.{} },
+    };
+    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
+    defer std.testing.allocator.free(encoded);
+    binary_reader.freeSpectra(std.testing.allocator, try block.decodeBlock(std.testing.allocator, encoded));
+
+    // Header bytes 14 and 18 hold the intensity scale and 17 the FOR width. The payload ends in
+    // the u16 FOR base and the length of an empty FOR payload.
+    const cases = [_]struct { at: usize, expected: anyerror }{
+        .{ .at = 14, .expected = error.InvalidBlockHeader },
+        .{ .at = 17, .expected = error.InvalidBlockHeader },
+        .{ .at = 18, .expected = error.InvalidBlockHeader },
+        .{ .at = encoded.len - 6, .expected = error.InvalidIntensityPayload },
+    };
+    for (cases) |case| {
+        encoded[case.at] ^= 1;
+        defer encoded[case.at] ^= 1;
+        resealBlock(encoded);
+        try std.testing.expectError(case.expected, block.decodeBlock(std.testing.allocator, encoded));
+    }
+}
+
 test "[failure] - [empty rANS streams]: rejects flags without encoded bytes" {
     var mz = [_]f64{ 100.0, 101.0, 102.0 };
     var intensity = [_]f32{ 1.0, 1.0, 1.0 };

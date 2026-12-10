@@ -465,6 +465,7 @@ pub fn decodeBlockWithScratch(allocator: Allocator, scratch: Allocator, block_by
     } else {
         if (payload.len - offset < 6) return error.UnexpectedEndOfStream;
         const intensity_base = common.readIntLe(u16, payload[offset .. offset + 2]);
+        if (total_peaks == 0 and intensity_base != 0) return error.InvalidIntensityPayload;
         offset += 2;
         const intensity_payload_len = common.readIntLe(u32, payload[offset .. offset + 4]);
         offset += 4;
