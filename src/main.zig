@@ -455,6 +455,12 @@ const LosslessCheck = struct {
     }
 };
 
+/// The largest error the lossy m/z transform leaves on `mz`: half a step, plus the rounding of
+/// its multiplication, integer conversion, and division.
+fn lossyMzErrorLimit(mz: f64) f64 {
+    return LOSSY_MZ_HALF_STEP_DA + 4.0 * std.math.floatEps(f64) * (mz + LOSSY_MZ_HALF_STEP_DA);
+}
+
 /// The lossy comparison, fed one spectrum pair at a time.
 const LossyCheck = struct {
     /// mzML lossy archives keep some arrays exact, so a bit-identical peak value also passes.
@@ -465,6 +471,7 @@ const LossyCheck = struct {
     numeric_domain_mismatch: bool = false,
     mz_quantization_mismatch: bool = false,
     mz_max: f64 = 0.0,
+    mz_over_limit: bool = false,
     intensity_log_max: f64 = 0.0,
 
     fn add(self: *LossyCheck, o: binary_reader.RawSpectrum, d: binary_reader.RawSpectrum) void {
@@ -498,7 +505,9 @@ const LossyCheck = struct {
             };
             const expected_mz = quantize.dequantizeMzValue(quantized_mz, DEFAULT_ENCODE_OPTIONS.mz_scale_factor) catch unreachable;
             if (@as(u64, @bitCast(dm)) != @as(u64, @bitCast(expected_mz))) self.mz_quantization_mismatch = true;
-            self.mz_max = @max(self.mz_max, @abs(om - dm));
+            const mz_error = @abs(om - dm);
+            self.mz_max = @max(self.mz_max, mz_error);
+            if (mz_error > lossyMzErrorLimit(om)) self.mz_over_limit = true;
         }
 
         if (self.exact_allowed and @as(u32, @bitCast(oi)) == @as(u32, @bitCast(di))) return;
@@ -540,7 +549,12 @@ const LossyCheck = struct {
             printStdout(io, "FAIL mz_quantized_values\n", .{});
             all_pass = false;
         } else printStdout(io, "PASS mz_quantized_values exact\n", .{});
-        printStdout(io, "PASS mz_max_observed_error {d:.12} Da (nominal half-step {d:.9} Da plus f64 rounding)\n", .{ self.mz_max, LOSSY_MZ_HALF_STEP_DA });
+        if (self.mz_over_limit) all_pass = false;
+        printStdout(io, "{s} mz_max_observed_error {d:.12} Da (nominal half-step {d:.9} Da plus f64 rounding)\n", .{
+            if (self.mz_over_limit) "FAIL" else "PASS",
+            self.mz_max,
+            LOSSY_MZ_HALF_STEP_DA,
+        });
 
         const max_log = std.math.log1p(@as(f64, std.math.floatMax(f32)));
         const stored_max: f32 = @floatCast(max_log);

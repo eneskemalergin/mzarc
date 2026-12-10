@@ -16,6 +16,8 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 - **Dump V1 archives:**
   - Refuse a lossy block without peaks whose intensity scale, width, or base is not zero. `encode` always writes zeros there.
+- **Commands:**
+  - `validate` fails its `mz_max_observed_error` line when an m/z error is larger than the half-step and f64 rounding allow. The line used to say `PASS` whatever the error was; the exit status was right.
 
 ## [0.5.0] - 2026-12-05
 

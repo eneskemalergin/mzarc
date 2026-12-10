@@ -105,12 +105,17 @@ run_lossy_validation() {
         echo "FAIL lossy validation mismatch" >&2
         return 1
     fi
-    if [[ $output != *"FAIL mz_quantized_values"* ]]; then
+    if [[ $output != *"FAIL mz_quantized_values"*"FAIL mz_max_observed_error "* ]]; then
         printf '%s\n' "$output" >&2
         echo "FAIL lossy validation mismatch result" >&2
         return 1
     fi
     echo "PASS lossy validation mismatch"
+
+    # The source's own m/z values are not on the lossy grid, and no error is smaller.
+    expect_rejection 'lossy validation of values off the grid' \
+        '*FAIL mz_quantized_values*PASS mz_max_observed_error 0.000000000000 Da*' 'error: ValidationFailed' \
+        "$mzarc" validate "$fixture" "$fixture" --mode=lossy
 }
 
 round_trip() {
@@ -258,7 +263,7 @@ check_mzml_archives() {
     # Byte 28 is the first m/z of the first spectrum; zero is neither the source value nor its quantization.
     printf '\0\0\0\0\0\0\0\0' | dd \
         of="$scratch/lossy-dump-invalid.bin" bs=1 seek=28 count=8 conv=notrunc 2>/dev/null
-    expect_rejection 'mzML lossy bounds validation rejects a changed m/z' '*FAIL mz_quantized_values*' 'error: ValidationFailed' \
+    expect_rejection 'mzML lossy bounds validation rejects a changed m/z' '*FAIL mz_quantized_values*FAIL mz_max_observed_error *' 'error: ValidationFailed' \
         "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump-invalid.bin" --mode=mzml-lossy
     expect_rejection 'mzML lossy bounds validation rejects --intensity-quant' '' 'error: InvalidArguments' \
         "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump.bin" --mode=mzml-lossy --intensity-quant 4096
