@@ -7,9 +7,10 @@
 //! words a step needs or emits are moved to or from their lanes with `vpermd` and a 256-entry
 //! index table. Without AVX2 the same loops run one lane at a time.
 //!
-//! The encoders divide exactly: the AVX2 quotient comes from double-precision division (x <
-//! 2^32 and f <= 4096, so the fraction of x / f is a multiple of 1 / f and never rounds up to
-//! the next integer), the scalar one from integer division.
+//! The encoders divide exactly. A state x < 2^32 over a frequency f <= 4096 has a fraction that is
+//! a multiple of 1 / f, so a quotient that is less than 1 / 4096 too large still has the right
+//! whole part. The AVX2 quotient comes from double-precision division, the scalar one from a
+//! product with a reciprocal.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -116,14 +117,24 @@ inline fn decodeStep(x: *V8, e: V8, enc: []const u8, p: *usize) void {
     x.* = xn;
 }
 
+/// 1 for true, in a form the compiler cannot turn into a branch. Whether a state takes a word is
+/// as hard to predict as the data are to compress.
+inline fn flagBit(flag: bool) u32 {
+    const v: u32 = @intFromBool(flag);
+    if (builtin.zig_backend != .stage2_llvm) return v;
+    return asm (""
+        : [out] "=r" (-> u32),
+        : [in] "0" (v),
+    );
+}
+
 /// One scalar decode step with an entry of the same layout.
 inline fn decodeOne(x: *u32, e: u32, enc: []const u8, p: *usize) void {
-    var v = (((e >> 12) & 0xfff) + 1) * (x.* >> P) + (e & 0xfff);
+    const v = (((e >> 12) & 0xfff) + 1) * (x.* >> P) + (e & 0xfff);
     const w: u32 = std.mem.readInt(u16, enc[p.*..][0..2], .little);
-    const need = v < word_lower;
-    v = if (need) (v << 16) | w else v;
-    p.* += @as(usize, @intFromBool(need)) << 1;
-    x.* = v;
+    const need = flagBit(v < word_lower);
+    x.* = (v << @intCast(16 * need)) | (w & (0 -% need));
+    p.* += 2 * need;
 }
 
 /// `x / f` for eight lanes, exactly; see the module comment.
@@ -160,17 +171,38 @@ inline fn encodeStep(x: *V8, e: V8, words: [*]align(1) u16, wp: *usize) void {
     x.* = (q << @splat(P)) + (v - q * f) + start;
 }
 
-/// One scalar encode step with packed symbol data of the same layout.
-inline fn encodeOne(x: *u32, e: u32, words: [*]align(1) u16, wp: *usize) void {
-    const f = e & 0x1fff;
-    var v = x.*;
-    if ((v >> 20) >= f) {
-        words[wp.* - 1] = @truncate(v);
-        wp.* -= 1;
-        v >>= 16;
+/// What the scalar encode step needs of a byte.
+const Symbol = struct {
+    /// More than 2^44 / frequency by at most 1. The upper half of its product with x * 2^20 is
+    /// the quotient, because x < 2^32 keeps the excess below 1 / 4096.
+    reciprocal: u64,
+    frequency: u32,
+    start: u32,
+
+    /// From the vector step's data of a byte that has a frequency.
+    inline fn of(e: u32) Symbol {
+        const f = e & 0x1fff;
+        const quotient_floor: i64 = @intFromFloat(0x1p44 / @as(f64, @floatFromInt(f)));
+        return .{ .reciprocal = @intCast(quotient_floor + 1), .frequency = f, .start = e >> 13 };
     }
-    const q = v / f;
-    x.* = (q << P) + (v - q * f) + (e >> 13);
+
+    fn all(sym: *const [256]u32, out: *[256]Symbol) void {
+        for (sym, out) |e, *s| if (e & 0x1fff != 0) {
+            s.* = .of(e);
+        };
+    }
+};
+
+/// One scalar encode step, without a branch or a division. The word below `wp` is written
+/// either way.
+inline fn encodeOne(x: *u32, s: *const Symbol, words: [*]align(1) u16, wp: *usize) void {
+    const v = x.*;
+    const emit = (v >> 20) >= s.frequency;
+    words[wp.* - 1] = @truncate(v);
+    wp.* -= @intFromBool(emit);
+    const w = if (emit) v >> 16 else v;
+    const q: u32 = @intCast(@as(u128, @as(u64, w) << 20) * s.reciprocal >> 64);
+    x.* = w + s.start + q * (prec - s.frequency);
 }
 
 /// Packed symbol data (frequency, cumulative start) of a frequency table.
@@ -213,7 +245,7 @@ pub fn o0EncodeFreqs(input: []const u8, out: []u8, freqs: *const [256]u16) usize
     if (has_avx2) {
         while (i % L != 0) {
             i -= 1;
-            encodeOne(&st[i % L], sym[input[i]], words, &wp);
+            encodeOne(&st[i % L], &.of(sym[input[i]]), words, &wp);
         }
         var xs: [4]V8 = undefined;
         inline for (0..4) |k| xs[k] = st[k * 8 ..][0..8].*;
@@ -229,9 +261,11 @@ pub fn o0EncodeFreqs(input: []const u8, out: []u8, freqs: *const [256]u16) usize
         }
         inline for (0..4) |k| st[k * 8 ..][0..8].* = xs[k];
     } else {
+        var symbols: [256]Symbol = undefined;
+        Symbol.all(&sym, &symbols);
         while (i > 0) {
             i -= 1;
-            encodeOne(&st[i % L], sym[input[i]], words, &wp);
+            encodeOne(&st[i % L], &symbols[input[i]], words, &wp);
         }
     }
     const nw = n + 9 - wp;
@@ -283,6 +317,20 @@ pub fn o0DecodeBody(table: *const O0Table, body: []const u8, out: []u8) !void {
             }
         }
         inline for (0..4) |v| st[v * 8 ..][0..8].* = xs[v];
+    } else {
+        while (i + L <= n) : (i += L) {
+            if (p > limit) return error.Truncated;
+            // Four lanes a step. With all of them in one, the states do not fit the registers, and
+            // moving them to and from the stack takes longer than the decoding.
+            var j: usize = 0;
+            while (j < L) : (j += 4) {
+                inline for (0..4) |k| {
+                    const e = table[st[j + k] & (prec - 1)];
+                    decodeOne(&st[j + k], e, enc, &p);
+                    out[i + j + k] = @truncate(e >> 24);
+                }
+            }
+        }
     }
     while (i < n) : (i += 1) {
         if (p > limit) return error.Truncated;
@@ -371,7 +419,7 @@ pub fn o1EncodeCounted(input: []const u8, fixed: ?[]const u8, out: []u8, precoun
     var q = n;
     while (q > last_start + seg) {
         q -= 1;
-        encodeOne(&st[L - 1], sym[input[q - 1] >> o1_shift][input[q]], words, &wp);
+        encodeOne(&st[L - 1], &.of(sym[input[q - 1] >> o1_shift][input[q]]), words, &wp);
     }
     var i = seg;
     if (has_avx2) {
@@ -384,18 +432,20 @@ pub fn o1EncodeCounted(input: []const u8, fixed: ?[]const u8, out: []u8, precoun
             inline while (k > 0) {
                 k -= 1;
                 var ev: [8]u32 = undefined;
-                inline for (0..8) |t| ev[t] = pairSym(&sym, input, (8 * k + t) * seg, i);
+                inline for (0..8) |t| ev[t] = pairSym(u32, &sym, input, (8 * k + t) * seg, i).*;
                 encodeStep(&xs[k], ev, words, &wp);
             }
         }
         inline for (0..VN) |k| st[k * 8 ..][0..8].* = xs[k];
     } else {
+        var symbols: [nctx][256]Symbol = undefined;
+        for (&sym, &symbols) |*of_context, *out_symbols| Symbol.all(of_context, out_symbols);
         while (i > 0) {
             i -= 1;
             var j: usize = L;
             while (j > 0) {
                 j -= 1;
-                encodeOne(&st[j], pairSym(&sym, input, j * seg, i), words, &wp);
+                encodeOne(&st[j], pairSym(Symbol, &symbols, input, j * seg, i), words, &wp);
             }
         }
     }
@@ -412,11 +462,11 @@ pub fn o1EncodeCounted(input: []const u8, fixed: ?[]const u8, out: []u8, precoun
 }
 
 /// Symbol data for position `i` of the segment starting at `seg_start` (context 0 at its start).
-inline fn pairSym(sym: *const [o1_contexts][256]u32, input: []const u8, seg_start: usize, i: usize) u32 {
-    if (i == 0) return sym[0][input[seg_start]];
+inline fn pairSym(comptime T: type, sym: *const [o1_contexts][256]T, input: []const u8, seg_start: usize, i: usize) *const T {
+    if (i == 0) return &sym[0][input[seg_start]];
     // The lane's (previous, current) bytes in one 16-bit load.
     const pair: u32 = std.mem.readInt(u16, input[seg_start + i - 1 ..][0..2], .little);
-    return sym[(pair & 0xff) >> o1_shift][pair >> 8];
+    return &sym[(pair & 0xff) >> o1_shift][pair >> 8];
 }
 
 /// Pair counts of `input` with each byte's context its previous byte (the first byte's 0).

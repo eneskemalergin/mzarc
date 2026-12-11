@@ -13,6 +13,8 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
   - Archives written by 0.5.0 and earlier must be encoded again: `decode` and `inspect` refuse them by name (`ArchiveFromEarlierVersion`). Those versions refuse archives written by this one (`ChecksumMismatch`). Archives of mzML documents are not affected.
 - **Memory:**
   - `encode` and `decode` of Dump V1 keep less for each spectrum of the file: 4 bytes instead of about 35 to encode, and about 8 instead of 15 to decode. At the limit of 500,000 spectra, with 10 peaks each, encode takes 2.8 MiB instead of 17.8 and decode 4.9 instead of 8.1. Archives are unchanged.
+- **Speed:**
+  - Exact mzML archives are faster to write and to read on CPUs without AVX2. The archives do not change.
 
 ### Fixed
 

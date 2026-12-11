@@ -12,44 +12,61 @@ const Allocator = std.mem.Allocator;
 pub const word_lower: u32 = 1 << 16;
 
 /// Scales `counts` to frequencies summing to `target`: every used byte gets at least 1, the
-/// remainder goes to the largest fractional parts (ties to the larger count), and an excess is
-/// taken from the smallest fractional parts among frequencies above 1. All zero for no counts.
+/// remainder goes to the largest fractional parts (ties to the larger count, then to the lower
+/// byte), and an excess is taken from the smallest fractional parts among frequencies above 1
+/// (ties from the larger frequency, then from the lower byte). All zero for no counts.
 pub fn normalizeTo(counts: *const [256]u32, out: *[256]u16, target: u32) void {
     var total: u64 = 0;
     for (counts) |c| total += c;
     out.* = @splat(0);
     if (total == 0) return;
-    var rem: [256]u64 = @splat(0);
+    var parts: [256]Part = undefined;
+    var used: usize = 0;
     var assigned: u32 = 0;
     for (counts, 0..) |c, s| {
         if (c == 0) continue;
         const scaled = @as(u64, c) * target;
-        var f: u32 = @intCast(scaled / total);
-        if (f == 0) f = 1;
+        const f: u32 = @max(1, @as(u32, @intCast(scaled / total)));
         out[s] = @intCast(f);
-        rem[s] = scaled % total;
+        parts[used] = .{ .fraction = scaled % total, .count = c, .byte = @intCast(s) };
+        used += 1;
         assigned += f;
     }
-    while (assigned < target) : (assigned += 1) {
-        var best: usize = 0;
-        var found = false;
-        for (0..256) |s| if (counts[s] != 0 and (!found or rem[s] > rem[best] or (rem[s] == rem[best] and counts[s] > counts[best]))) {
-            best = s;
-            found = true;
-        };
-        out[best] += 1;
-        rem[best] = 0;
+    if (assigned < target) {
+        // Less than one is missing for each byte with a fraction, so none gets two.
+        std.sort.pdq(Part, parts[0..used], {}, Part.before);
+        for (parts[0 .. target - assigned]) |part| out[part.byte] += 1;
+        return;
     }
-    while (assigned > target) : (assigned -= 1) {
-        var best: usize = 0;
-        var found = false;
-        for (0..256) |s| if (out[s] > 1 and (!found or rem[s] < rem[best] or (rem[s] == rem[best] and out[s] > out[best]))) {
-            best = s;
-            found = true;
-        };
-        out[best] -= 1;
+    while (assigned > target) {
+        var from: usize = undefined;
+        var least: u64 = std.math.maxInt(u64);
+        var alone = true;
+        for (parts[0..used]) |part| {
+            if (out[part.byte] == 1 or part.fraction > least) continue;
+            alone = part.fraction != least;
+            if (alone or out[part.byte] > out[from]) from = part.byte;
+            least = part.fraction;
+        }
+        // A byte gives until it has one left, unless another has the same fraction.
+        const n = if (alone) @min(assigned - target, out[from] - 1) else 1;
+        out[from] -= @intCast(n);
+        assigned -= n;
     }
 }
+
+/// What a byte's share of the target is above a whole number.
+const Part = struct {
+    fraction: u64,
+    count: u32,
+    byte: u8,
+
+    fn before(_: void, a: Part, b: Part) bool {
+        if (a.fraction != b.fraction) return a.fraction > b.fraction;
+        if (a.count != b.count) return a.count > b.count;
+        return a.byte < b.byte;
+    }
+};
 
 /// `L` lanes over contiguous segments (lag-1 contexts within each), but all lanes share one
 /// 16-bit word stream: the encoder visits (position descending, lane descending) and the decoder
@@ -548,6 +565,79 @@ pub fn O0(comptime L: usize) type {
 }
 
 // --- Tests ---
+
+/// `normalizeTo` as its rule reads: one unit at a time, each to or from the best byte.
+fn normalizeByUnits(counts: *const [256]u32, target: u32) [256]u16 {
+    var total: u64 = 0;
+    for (counts) |c| total += c;
+    var out: [256]u16 = @splat(0);
+    var fractions: [256]u64 = @splat(0);
+    var assigned: u32 = 0;
+    for (counts, 0..) |c, s| if (c != 0) {
+        out[s] = @intCast(@max(1, @as(u64, c) * target / total));
+        fractions[s] = @as(u64, c) * target % total;
+        assigned += out[s];
+    };
+    while (assigned != target) {
+        const missing = assigned < target;
+        var best: ?usize = null;
+        for (0..256) |s| {
+            if (if (missing) counts[s] == 0 else out[s] <= 1) continue;
+            const b = best orelse {
+                best = s;
+                continue;
+            };
+            const better = if (fractions[s] != fractions[b])
+                (fractions[s] > fractions[b]) == missing
+            else if (missing) counts[s] > counts[b] else out[s] > out[b];
+            if (better) best = s;
+        }
+        if (missing) {
+            out[best.?] += 1;
+            fractions[best.?] = 0;
+            assigned += 1;
+        } else {
+            out[best.?] -= 1;
+            assigned -= 1;
+        }
+    }
+    return out;
+}
+
+test "[differential] - [frequencies]: equal the ones handed out unit by unit" {
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    var short: usize = 0;
+    var over: usize = 0;
+    for (0..3000) |round| {
+        var counts: [256]u32 = @splat(0);
+        const used = 1 + r.uintLessThan(usize, 256);
+        // From even counts to a few large ones beside many of 1, and with many ties.
+        const largest = @as(u32, 1) << @intCast(round % 18);
+        for (counts[0..used]) |*c| c.* = switch (round % 3) {
+            0 => 1 + r.uintLessThan(u32, largest),
+            1 => if (r.uintLessThan(u32, 20) == 0) 1 + r.uintLessThan(u32, 16 * largest) else 1,
+            else => largest * (1 + r.uintLessThan(u32, 3)),
+        };
+        r.shuffle(u32, &counts);
+        const target: u32 = if (round % 5 == 0) 1024 else 4096;
+        var fast: [256]u16 = undefined;
+        normalizeTo(&counts, &fast, target);
+        const slow = normalizeByUnits(&counts, target);
+        try std.testing.expectEqualSlices(u16, &slow, &fast);
+
+        var total: u64 = 0;
+        for (counts) |c| total += c;
+        var first: u64 = 0;
+        for (counts) |c| if (c != 0) {
+            first += @max(1, @as(u64, c) * target / total);
+        };
+        short += @intFromBool(first < target);
+        over += @intFromBool(first > target);
+    }
+    // Both ways to correct a first sum were needed often.
+    try std.testing.expect(short > 500 and over > 500);
+}
 
 test "[property] - [exact order-0 rANS]: round trips every length and lane count" {
     const gpa = std.testing.allocator;
