@@ -1,8 +1,8 @@
-//! Tells whether the codecs' x86-64-v3 instance is linked and this CPU can run it.
+//! Tells whether the exact mode's x86-64-v3 instance is linked and this CPU can run it.
 //!
-//! A release build targets the architecture's baseline. On x86-64 it also links both codecs built
-//! for x86-64-v3, with AVX2, as one object (`v3_object.zig`), and each codec calls that instance
-//! where `usable` says so. All instances write the same bytes and read each other's.
+//! A release build targets the architecture's baseline. On x86-64 it also links the exact mode built
+//! for x86-64-v3, with AVX2, as one object (`v3_object.zig`), and `exact_dispatch.zig` calls that
+//! instance where `usable` says so. Both write the same bytes and read each other's.
 
 const std = @import("std");
 const builtin = @import("builtin");

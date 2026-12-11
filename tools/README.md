@@ -2,7 +2,7 @@
 
 `smoke_test.sh` runs the CLI checks in `zig build ci` against the stripped binary. It needs no Python and no local mzML data.
 
-`build_mscompress.sh` builds MScompress 1.0.16, the spectra-only peer that [`bench/`](../bench/README.md) compares against. The mass-spectrometry MScompress CLI must come from `tools/bin/mscompress-msz`; the command named `mscompress` on some Linux systems is an unrelated Microsoft compression utility.
+`build_mscompress.sh` builds MScompress 1.0.16, the peer for mass spectrometry files that [`bench/`](../bench/README.md) compares against. The mass-spectrometry MScompress CLI must come from `tools/bin/mscompress-msz`; the command named `mscompress` on some Linux systems is an unrelated Microsoft compression utility.
 
 ```bash
 bash tools/build_mscompress.sh

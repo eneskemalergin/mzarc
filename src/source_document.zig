@@ -19,14 +19,12 @@ const Primitive = @FieldType(mzml.model.Encoding, "primitive");
 const Pipeline = @FieldType(mzml.model.Encoding, "pipeline");
 
 pub const flag_source_document: u32 = 1 << 4;
+const dump_archive_flags: u32 = 0b111;
 const mzml_namespace = "http://psi.hupo.org/ms/mzml";
 const codec_zlib: u16 = 1;
 const codec_blocks: u16 = 2;
 const profile_exact: u16 = 0;
 const profile_lossy_1: u16 = 1;
-
-const mz_scale: u32 = 500_000;
-pub const intensity_levels: u16 = 16_384;
 
 // Limits: one array's decoded values, the raw span held before an array, parameter groups kept
 // from the header, element positions, and how far a source index value may sit before its element.
@@ -82,6 +80,7 @@ pub const Header = struct {
         if (std.mem.readInt(u16, bytes[4..6], .little) != codec.version_major or
             std.mem.readInt(u16, bytes[6..8], .little) != codec.version_minor) return error.UnsupportedVersion;
         const flags = std.mem.readInt(u32, bytes[8..12], .little);
+        if (flags & flag_source_document == 0 and flags & ~dump_archive_flags == 0) return error.ArchiveFromEarlierVersion;
         if (flags & ~(flag_source_document | codec.flag_lossless) != 0 or flags & flag_source_document == 0) return error.InvalidFlags;
         const mode: Mode = if (flags & codec.flag_lossless != 0) .exact else .lossy;
         const codec_id = std.mem.readInt(u16, bytes[12..14], .little);
@@ -97,12 +96,6 @@ pub const Header = struct {
         };
     }
 };
-
-/// Whether a `.mzarc` header announces a source-document archive.
-pub fn isSourceDocument(bytes: *const [codec.header_len]u8) bool {
-    return std.mem.eql(u8, bytes[0..4], &codec.magic) and
-        std.mem.readInt(u32, bytes[8..12], .little) & flag_source_document != 0;
-}
 
 pub const Summary = struct {
     mode: Mode,
@@ -430,13 +423,13 @@ fn codeArray(allocator: Allocator, kind: Kind, values: mzml.arrays.Values) !?Cod
             // f32 values survive exactly when rounding the reconstruction to f32 gives them back.
             var f32_values = true;
             for (source, codes) |value, *code| {
-                code.* = quantize.quantizeMzValue(value, mz_scale) catch {
+                code.* = quantize.quantizeMz(value) orelse {
                     allocator.free(codes);
                     return null;
                 };
                 if (f32_values) {
                     const narrow: f32 = @floatCast(value);
-                    const restored: f32 = @floatCast(quantize.dequantizeMzValue(code.*, mz_scale) catch unreachable);
+                    const restored: f32 = @floatCast(quantize.dequantizeMz(code.*));
                     f32_values = @as(u64, @bitCast(@as(f64, narrow))) == @as(u64, @bitCast(value)) and
                         @as(u32, @bitCast(restored)) == @as(u32, @bitCast(narrow));
                 }
@@ -460,8 +453,7 @@ fn codeArray(allocator: Allocator, kind: Kind, values: mzml.arrays.Values) !?Cod
             for (narrow) |value| if (!std.math.isFinite(value) or value < 0) return null;
             const log_max = quantize.intensityLogMax(narrow);
             const codes = try allocator.alloc(u16, narrow.len);
-            errdefer allocator.free(codes);
-            for (narrow, codes) |value, *code| code.* = try quantize.quantizeIntensityValueScaled(value, intensity_levels, log_max);
+            for (narrow, codes) |value, *code| code.* = quantize.quantizeIntensity(value, log_max);
             return .{ .intensity = .{ .log_max = log_max, .codes = codes } };
         },
     }
@@ -877,7 +869,7 @@ const ArrayDecoder = struct {
     text: std.ArrayList(u8) = .empty,
     // Every peak at one level decodes to the same value, so each array computes each level once.
     // Only the slots an array filled are reset afterwards, so a short array costs only its length.
-    levels: [intensity_levels + 1]u32 = @splat(unset_level),
+    levels: [quantize.INTENSITY_LEVELS + 1]u32 = @splat(unset_level),
     filled: std.ArrayList(u16) = .empty,
 
     fn deinit(self: *ArrayDecoder) void {
@@ -919,7 +911,7 @@ const ArrayDecoder = struct {
                         .delta => std.math.add(u64, previous, try stream.readLeb128()) catch return error.InvalidRecord,
                     };
                     previous = code;
-                    value.* = try quantize.dequantizeMzValue(code, mz_scale);
+                    value.* = quantize.dequantizeMz(code);
                     if (f32_values) {
                         const narrow: f32 = @floatCast(value.*);
                         if (!std.math.isFinite(narrow)) return error.InvalidRecord;
@@ -930,6 +922,7 @@ const ArrayDecoder = struct {
             },
             .intensity => blk: {
                 const log_max: f32 = @bitCast(try stream.readInt(u32));
+                if (!(log_max >= 0 and std.math.isFinite(log_max))) return error.InvalidRecord;
                 try self.values32.resize(self.allocator, count);
                 defer {
                     for (self.filled.items) |code| self.levels[code] = unset_level;
@@ -937,9 +930,9 @@ const ArrayDecoder = struct {
                 }
                 for (self.values32.items) |*value| {
                     const code = try stream.readInt(u16);
-                    if (code > intensity_levels) return error.InvalidRecord;
+                    if (code > quantize.INTENSITY_LEVELS) return error.InvalidRecord;
                     if (self.levels[code] == unset_level) {
-                        self.levels[code] = @bitCast(try quantize.dequantizeIntensityValueScaled(code, intensity_levels, log_max));
+                        self.levels[code] = @bitCast(quantize.dequantizeIntensity(code, log_max));
                         try self.filled.append(self.allocator, code);
                     }
                     value.* = @bitCast(self.levels[code]);

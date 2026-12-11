@@ -1,7 +1,7 @@
-//! Vector encoders and decoders for the two rANS chunk coders: interleaved order-0 with 32 lanes
-//! (`rans.O0(32)`), which the block codec and the exact mode use, and segmented order-1 with 48
-//! lanes, 12-bit frequencies, and four contexts (`rans.IntP(48, 12)`, context shift 6), which the
-//! exact mode uses. Each writes and reads exactly the bytes of its scalar reference.
+//! Vector encoders and decoders for the exact mode's two rANS chunk coders: interleaved order-0 with
+//! 32 lanes (`rans.O0(32)`), and segmented order-1 with 48 lanes, 12-bit frequencies, and four
+//! contexts (`rans.IntP(48, 12)`, context shift 6). Each writes and reads exactly the bytes of its
+//! scalar reference.
 //!
 //! With AVX2 eight lanes move at once: table lookups gather eight entries, and the 16-bit
 //! words a step needs or emits are moved to or from their lanes with `vpermd` and a 256-entry

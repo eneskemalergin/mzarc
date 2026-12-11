@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const codec = @import("codec");
-const quantize = @import("quantize");
 const source_document = @import("source_document");
 
 const fixture = "test/fixtures/small.mzML";
@@ -201,6 +200,17 @@ test "[failure] - [source-document header]: rejects the block-stream codec in lo
     std.mem.writeInt(u32, bytes[8..12], source_document.flag_source_document | codec.flag_lossless, .little);
     std.mem.writeInt(u16, bytes[14..16], 0, .little);
     try std.testing.expectEqual(@as(u16, 2), (try source_document.Header.decode(&bytes)).codec);
+}
+
+test "[failure] - [source-document header]: names an archive that an earlier version made of a dump" {
+    var bytes: [codec.header_len]u8 = @splat(0);
+    bytes[0..4].* = codec.magic;
+    std.mem.writeInt(u16, bytes[4..6], codec.version_major, .little);
+    for (0..9) |flags| {
+        std.mem.writeInt(u32, bytes[8..12], @intCast(flags), .little);
+        const expected = if (flags < 8) error.ArchiveFromEarlierVersion else error.InvalidFlags;
+        try std.testing.expectError(expected, source_document.Header.decode(&bytes));
+    }
 }
 
 test "[property] - [source-document exact]: round trips the fixture byte for byte" {
@@ -717,9 +727,62 @@ test "[property] - [source-document lossy]: restores f32-valued m/z exactly and 
     defer std.testing.allocator.free(output);
     var expected_values: [f64_values.len]f64 = undefined;
     for (f64_values, &expected_values) |value, *expected| {
-        expected.* = try quantize.dequantizeMzValue(try quantize.quantizeMzValue(value, 500_000), 500_000);
+        expected.* = @round(value * 500_000) / 500_000;
     }
     var expected_doc: [2048]u8 = undefined;
     var expected_text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(try mzDocument(&expected_doc, &expected_text, &expected_values), output);
+}
+
+/// The values between the first pair of `<binary>` tags of `document`.
+fn binaryValues(comptime T: type, document: []const u8, values: []T) !void {
+    const start = std.mem.indexOf(u8, document, "<binary>").? + "<binary>".len;
+    const end = std.mem.indexOf(u8, document, "</binary>").?;
+    try std.base64.standard.Decoder.decode(std.mem.sliceAsBytes(values), document[start..end]);
+}
+
+test "[property] - [source-document lossy]: random values stay within the limits of the format" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    var doc: [2048]u8 = undefined;
+    var text: [512]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    const random = prng.random();
+
+    for (0..200) |round| {
+        var mz: [32]f64 = undefined;
+        for (&mz) |*value| value.* = std.math.exp2(24 * random.float(f64));
+        try tmp.dir.writeFile(io, .{ .sub_path = "mz", .data = try mzDocument(&doc, &text, &mz) });
+        // From an array of small values to one that reaches the largest f32, each with a zero.
+        var intensities: [32]f32 = undefined;
+        const largest = 128 * @as(f64, @floatFromInt(round % 20 + 1)) / 20;
+        for (&intensities) |*value| value.* = @floatCast(@min(std.math.floatMax(f32), std.math.exp2(largest - 40 * random.float(f64))));
+        intensities[random.uintLessThan(usize, intensities.len)] = 0;
+        try tmp.dir.writeFile(io, .{ .sub_path = "intensity", .data = try oneArrayDocument(&doc, &text, &intensities, "") });
+
+        for ([_][]const u8{ "mz", "intensity" }) |name| {
+            const summary = try source_document.encodeLossy(io, allocator, try pathIn(&tmp, &a, name), try pathIn(&tmp, &b, "arc"));
+            try std.testing.expectEqual(@as(u64, 1), summary.arrays_coded);
+            _ = try source_document.decode(io, allocator, try pathIn(&tmp, &b, "arc"), try pathIn(&tmp, &a, name));
+        }
+        var restored_mz: [mz.len]f64 = undefined;
+        try binaryValues(f64, try tmp.dir.readFile(io, "mz", &doc), &restored_mz);
+        for (mz, restored_mz) |before, after| {
+            try std.testing.expect(@abs(before - after) <= 0.000001 + 4 * std.math.floatEps(f64) * before);
+        }
+        var restored: [intensities.len]f32 = undefined;
+        try binaryValues(f32, try tmp.dir.readFile(io, "intensity", &doc), &restored);
+        // The nearest level, half a step away at most, except that no positive value falls to zero.
+        const step = std.math.log1p(@as(f64, std.mem.max(f32, &intensities))) / 16_384.0;
+        for (intensities, restored) |before, after| {
+            const place = std.math.log1p(@as(f64, before));
+            const limit = if (place < step / 2) step else step / 2;
+            try std.testing.expect(@abs(place - std.math.log1p(@as(f64, after))) <= limit + 0x1p-22);
+            try std.testing.expectEqual(before == 0, after == 0);
+        }
+    }
 }

@@ -6,29 +6,26 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Four changes need action:
+mzarc is a file compressor for mzML files, and only that. The second path, through Dump V1 files, is gone.
 
-- **Encode Dump V1 files again.** Their archives have a new layout. `decode` and `inspect` refuse an archive that 0.5.0 or an earlier version wrote (`ArchiveFromEarlierVersion`), and those versions refuse one that this version wrote (`NonzeroReserved`). Archives of mzML documents still decode.
-- **Remove `--mz-rans-min-gain` and `--intensity-rans-min-gain` from `encode` commands.** A command with either option stops with an error.
-- **Read the new names in the output of `inspect --json`.** `spectrum_metadata_bytes` covers what `global_order_bytes`, `scan_id_bytes`, `rt_bytes`, `precursor_bytes`, and `peak_count_bytes` gave. `mz_bytes` and `intensity_bytes` each take the place of a metadata and a payload field.
+Three changes need action:
+
+- **Restore Dump V1 archives with version 0.5.0.** `decode` and `inspect` refuse them (`ArchiveFromEarlierVersion`). Exact and lossy archives of mzML files still decode, and new ones have the same bytes as before.
+- **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two dumps. mzDiff compares the mzML files themselves and shows what differs.
 - **Build with `-Dx86-64-v3=false` in place of `-Dexact-v3=false`.** The build stops on the old name.
 
 ### Changed
 
-- **Size of Dump V1 archives** (`encode`): lossless archives of centroid spectra are about a tenth smaller or more, and lossy ones a fifth to a third. Archives of profile spectra take about a quarter of the bytes or less, because m/z values are stored as positions on the instrument's calibration curve or in a dictionary of the values that repeat. Files with many small spectra gain more, because a block holds up to 1,024 spectra (before, 128).
-- **Exact values in lossy Dump V1 archives** (`encode --lossy`, `validate --mode=lossy`): a block keeps its m/z values when all of them are f32 values stored as f64, as many instruments write them, and its intensities when all of them are whole numbers. `validate` accepts a value that did not change.
-- **Speed and memory** (`encode`, `decode`): Dump V1 archives take less memory to write and to read, most of all with many spectra, and on x86-64 CPUs with AVX2 they are faster in both directions. On other CPUs, exact mzML archives are faster in both directions.
-- **Block reports** (`inspect --blocks`, `encode --verbose-blocks`): each block is listed with the bytes and the layout of its m/z values and intensities, such as `f64_bits/curve` and `integers/line`.
-- **Build option** (`-Dx86-64-v3`): the copy of the code for CPUs with AVX2 serves Dump V1 archives too, and the option that leaves it out has a name that fits both.
+- **`encode`** takes a file of any name. It took one that does not end in `.mzML` for a Dump V1 file.
+- **`inspect`** no longer prints `kind`, because there is only one kind of archive.
+- **Speed** (`encode`, `decode`): exact archives are faster to write and to read on CPUs without AVX2.
+- **Program**: 1.6 MB, from 1.9 MB.
 
 ### Removed
 
-- **Thresholds for rANS** (`--mz-rans-min-gain`, `--intensity-rans-min-gain`): `encode` estimates the size of every coding and takes the smallest.
-
-### Fixed
-
-- **Damage outside the payload** (`decode`, `inspect`): the checksum of a block covers its header and the order of its spectra as well as its payload. Before, one damaged byte in the header of a lossy block could change the decoded values without an error.
-- **m/z error check** (`validate`): the `mz_max_observed_error` line fails when an error is larger than the half-step and f64 rounding allow. Before, it said `PASS` whatever the error was, and only the exit status was right.
+- **Dump V1**: the commands `dump`, `dump-inspect`, `validate`, and `validate-adversarial`, Dump V1 files as the input of `encode`, and their archives.
+- **Options that only applied to Dump V1**: `--intensity-quant`, `--verbose-blocks`, `--verbose-timing`, `--mz-rans-min-gain`, and `--intensity-rans-min-gain`, and `--blocks` of `inspect`.
+- **`zig build check-fixture`**, whose file is gone.
 
 ## [0.5.0] - 2026-12-05
 

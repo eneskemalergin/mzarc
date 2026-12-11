@@ -4,9 +4,6 @@
 
 const std = @import("std");
 
-const FROZEN_SHA256 = "9d5a10167356db7afaa4e6c43832a7ea75a53e84dc74e679a881d5d8cf7cb2c6";
-const FROZEN_BIN = "test/fixtures/frozen.bin";
-
 pub fn build(b: *std.Build) void {
     switch (b.release_mode) {
         .safe, .small => std.process.fatal(
@@ -26,9 +23,6 @@ pub fn build(b: *std.Build) void {
 
     // --- Codec modules ---
 
-    const binary_reader_module = b.createModule(.{
-        .root_source_file = b.path("src/binary_reader.zig"),
-    });
     const quantize_module = b.createModule(.{
         .root_source_file = b.path("src/quantize.zig"),
     });
@@ -38,12 +32,11 @@ pub fn build(b: *std.Build) void {
     const crc32_module = b.dependency("crc32", .{ .target = target, .optimize = optimize }).module("crc32");
     // zipir is the release zmz pins, with zmz's kernel options, so both share one instance.
     const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = @as([]const u8, "dispatch") }).module("zipir");
-    // Both codecs built for x86-64-v3, which a baseline x86-64 build calls on CPUs that support it.
-    const v3_wanted = b.option(bool, "x86-64-v3", "Link the codecs built for x86-64-v3 into baseline x86-64 builds (default true)") orelse true;
+    // The exact mode built for x86-64-v3, which a baseline x86-64 build calls on CPUs that support it.
+    const v3_wanted = b.option(bool, "x86-64-v3", "Link the exact mode built for x86-64-v3 into baseline x86-64 builds (default true)") orelse true;
     const v3_linked = v3_wanted and target.result.cpu.arch == .x86_64 and
         !std.Target.x86.featureSetHasAll(target.result.cpu.features, .{ .avx2, .bmi2, .fma });
     const v3_module = v3Module(b, v3_linked);
-    const v3_unlinked_module = if (v3_linked) v3Module(b, false) else v3_module;
     if (v3_linked) v3_module.addObject(b.addObject(.{
         .name = "mzarc_v3",
         .root_module = b.createModule(.{
@@ -53,26 +46,12 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
             .omit_frame_pointer = false,
             .imports = &.{
-                .{ .name = "binary_reader", .module = binary_reader_module },
-                .{ .name = "quantize", .module = quantize_module },
                 .{ .name = "rans", .module = rans_module },
                 .{ .name = "zipir", .module = v3Zipir(b, v3Target(b, target), optimize) },
-                .{ .name = "v3", .module = v3_unlinked_module },
             },
         }),
         .use_llvm = true,
     }));
-    const block_module = b.createModule(.{
-        .root_source_file = b.path("src/block.zig"),
-        .imports = &.{
-            .{ .name = "binary_reader", .module = binary_reader_module },
-            .{ .name = "quantize", .module = quantize_module },
-            .{ .name = "rans", .module = rans_module },
-            .{ .name = "crc32", .module = crc32_module },
-            .{ .name = "zipir", .module = zipir },
-            .{ .name = "v3", .module = v3_module },
-        },
-    });
     const exact_module = b.createModule(.{
         .root_source_file = b.path("src/exact_dispatch.zig"),
         .imports = &.{
@@ -83,10 +62,6 @@ pub fn build(b: *std.Build) void {
     });
     const codec_module = b.createModule(.{
         .root_source_file = b.path("src/codec.zig"),
-        .imports = &.{
-            .{ .name = "binary_reader", .module = binary_reader_module },
-            .{ .name = "block", .module = block_module },
-        },
     });
 
     // --- CLI ---
@@ -102,7 +77,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "codec", .module = codec_module },
         },
     });
-
     const mzarc_cli = b.addExecutable(.{
         .name = "mzarc",
         .root_module = b.createModule(.{
@@ -113,11 +87,6 @@ pub fn build(b: *std.Build) void {
             .strip = release,
             .omit_frame_pointer = false,
             .imports = &.{
-                .{ .name = "binary_reader", .module = binary_reader_module },
-                .{ .name = "block", .module = block_module },
-                .{ .name = "codec", .module = codec_module },
-                .{ .name = "quantize", .module = quantize_module },
-                .{ .name = "zmz", .module = zmz },
                 .{ .name = "source_document", .module = source_document_module },
             },
         }),
@@ -127,10 +96,8 @@ pub fn build(b: *std.Build) void {
     // --- Verification ---
 
     const test_roots = [_][]const u8{
-        "test/test_binary_reader.zig",
-        "test/test_quantize.zig",
-        "test/test_block.zig",
         "test/test_codec.zig",
+        "test/test_quantize.zig",
         "test/test_source_document.zig",
     };
     const test_step = b.step("test", "Run unit tests");
@@ -142,10 +109,8 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .single_threaded = true,
                 .imports = &.{
-                    .{ .name = "binary_reader", .module = binary_reader_module },
                     .{ .name = "quantize", .module = quantize_module },
                     .{ .name = "crc32", .module = crc32_module },
-                    .{ .name = "block", .module = block_module },
                     .{ .name = "codec", .module = codec_module },
                     .{ .name = "source_document", .module = source_document_module },
                 },
@@ -162,18 +127,9 @@ pub fn build(b: *std.Build) void {
         if (as_v3 and !host_runs_v3) break;
         const own_target = if (as_v3) v3Target(b, target) else target;
         const own_zipir = if (as_v3) v3Zipir(b, own_target, optimize) else zipir;
-        const own_crc32 = if (as_v3) b.dependency("crc32", .{ .target = own_target, .optimize = optimize }).module("crc32") else crc32_module;
-        const own_v3 = if (as_v3) v3_unlinked_module else v3_module;
+        const own_v3 = if (as_v3) v3Module(b, false) else v3_module;
         const suites = [_]struct { name: []const u8, root: []const u8, imports: []const std.Build.Module.Import }{
             .{ .name = "rans", .root = "src/rans_simd.zig", .imports = &.{} },
-            .{ .name = "block", .root = "src/block.zig", .imports = &.{
-                .{ .name = "binary_reader", .module = binary_reader_module },
-                .{ .name = "quantize", .module = quantize_module },
-                .{ .name = "rans", .module = rans_module },
-                .{ .name = "crc32", .module = own_crc32 },
-                .{ .name = "zipir", .module = own_zipir },
-                .{ .name = "v3", .module = own_v3 },
-            } },
             .{ .name = "exact", .root = "src/exact_dispatch.zig", .imports = &.{
                 .{ .name = "zipir", .module = own_zipir },
                 .{ .name = "rans", .module = rans_module },
@@ -196,26 +152,6 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const fixture_digest_command =
-        "actual=$( (command -v sha256sum >/dev/null && sha256sum " ++
-        FROZEN_BIN ++ " || shasum -a 256 " ++ FROZEN_BIN ++
-        ") | awk '{print $1}' ); " ++
-        "expected=" ++ FROZEN_SHA256 ++ "; " ++
-        "if [ \"$actual\" = \"$expected\" ]; then echo 'PASS " ++
-        FROZEN_BIN ++ " sha256 ok'; " ++
-        "else echo \"FAIL " ++ FROZEN_BIN ++
-        " expected=$expected got=$actual\"; exit 1; fi";
-    const check_fixture_cmd = b.addSystemCommand(&.{
-        "sh",
-        "-c",
-        fixture_digest_command,
-    });
-    check_fixture_cmd.addFileInput(b.path(FROZEN_BIN));
-    b.step(
-        "check-fixture",
-        "Verify SHA-256 of test/fixtures/frozen.bin",
-    ).dependOn(&check_fixture_cmd.step);
-
     const smoke_cmd = b.addSystemCommand(&.{
         "bash",
         "tools/smoke_test.sh",
@@ -224,8 +160,7 @@ pub fn build(b: *std.Build) void {
     });
     smoke_cmd.step.dependOn(b.getInstallStep());
     smoke_cmd.step.dependOn(test_step);
-    smoke_cmd.step.dependOn(&check_fixture_cmd.step);
-    b.step("ci", "Run tests, fixture integrity, and CLI smoke checks").dependOn(&smoke_cmd.step);
+    b.step("ci", "Run the tests and the CLI smoke checks").dependOn(&smoke_cmd.step);
 }
 
 /// The target with the x86-64-v3 CPU (and PCLMUL, as zmz's own x86-64-v3 object uses, so the
@@ -238,7 +173,7 @@ fn v3Target(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedT
     return b.resolveTargetQuery(query);
 }
 
-/// The module that tells the codecs whether their x86-64-v3 instance is linked and usable.
+/// The module that tells the exact mode whether its x86-64-v3 instance is linked and usable.
 fn v3Module(b: *std.Build, linked: bool) *std.Build.Module {
     const options = b.addOptions();
     options.addOption(bool, "linked", linked);
