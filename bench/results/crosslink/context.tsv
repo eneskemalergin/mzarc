@@ -2,11 +2,8 @@ kind	benchmark
 source	<data root>/20080_L8B1_crosslink_1.mzML
 source_name	20080_L8B1_crosslink_1.mzML
 mzml_bytes	394069813
-dump_bytes	406797892
 spectra	4633
 peaks	33889014
-ms1	1464
-ms2	3169
 measured	2026-12-04T05:49:15-07:00
 cpu	AMD Ryzen 9 3950X 16-Core Processor
 host	Linux 7.3.6-200.fc44.x86_64 x86_64 GNU/Linux

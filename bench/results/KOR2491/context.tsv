@@ -2,11 +2,8 @@ kind	benchmark
 source	<data root>/KOR2491.mzML
 source_name	KOR2491.mzML
 mzml_bytes	78274207
-dump_bytes	207765848
 spectra	1004
 peaks	17311478
-ms1	1004
-ms2	0
 measured	2026-12-04T05:23:05-07:00
 cpu	AMD Ryzen 9 3950X 16-Core Processor
 host	Linux 7.3.6-200.fc44.x86_64 x86_64 GNU/Linux

@@ -87,6 +87,7 @@ The release build installs a stripped ReleaseFast binary for the host architectu
 - Sizes are a share of the mzML; the smallest peer is the smallest of gzip -6, zstd -3, and xz -6 on one thread.
 - The exact archive is the smallest on all three. It decodes faster than `zstd -3` on KOR2491 and crosslink and 5% slower on 15HCD, and encodes at 303 to 434 MiB/s, 57 to 176 times faster than `xz -6`.
 - The lossy archive is 20.56%, 44.44%, and 15.78% of the mzML on the same inputs.
+- MScompress restores the same values, not the same bytes. Its archives are 28.63%, 66.94%, and 73.58% of the mzML, and it decodes at 4 to 13 MiB/s.
 
 <p align="center">
   <picture>
@@ -142,6 +143,7 @@ src/         The compressor and the command
 test/        Tests and their two mzML files
 vendor/      wthecksum crc32, vendored unchanged
 tools/       Smoke test and peer-build commands
+validation/  Comparison of two mzML files, which the benchmark checks archives with
 bench/       Benchmark harness, per-input reports and rows, and summary figures
 ```
 

@@ -22,13 +22,12 @@ TOOLS = [
     ("exact", "gzip -6", "gzip -6", "v"),
     ("exact", "zstd -3 --single-thread", "zstd -3", "^"),
     ("exact", "xz -6 -T1", "xz -6", "X"),
+    ("values", "MScompress -t1", "MScompress", "P"),
     ("lossy", "mzarc lossy", "mzarc lossy", "D"),
-    ("spectra", "mzarc spectra", "mzarc spectra", "s"),
-    ("spectra", "MScompress -t1", "MScompress", "P"),
 ]
-DOCUMENT = ["mzarc exact", "gzip -6", "zstd -3", "xz -6", "mzarc lossy"]
-SPECTRA = ["mzarc spectra", "MScompress"]
-EXACT_PEERS = ["gzip -6", "zstd -3", "xz -6"]
+LOSSLESS = ["mzarc exact", "gzip -6", "zstd -3", "xz -6", "MScompress"]
+EVERY = LOSSLESS + ["mzarc lossy"]
+PEERS = LOSSLESS[1:]
 
 
 def in_words(n):
@@ -48,12 +47,12 @@ class Summary:
             self.inputs = list(csv.DictReader(f, delimiter="\t"))
         self.data = {}
         for i in self.inputs:
-            ctx, sections, steps, errors = fx.load_result(self.bench / "results" / i["label"])
+            ctx, sections, _ = fx.load_result(self.bench / "results" / i["label"])
             rows = {}
             for kind, method, label, _ in TOOLS:
                 # None when the run could not measure the method (its failures.tsv says why).
                 rows[label] = next((r for r in sections[kind] if r["method"] == method), None)
-            self.data[i["label"]] = dict(ctx=ctx, rows=rows, steps=steps, errors=errors, sections=sections)
+            self.data[i["label"]] = dict(ctx=ctx, rows=rows)
         self.labels = [i["label"] for i in self.inputs]
 
     def value(self, label, tool, key):
@@ -110,47 +109,40 @@ class Summary:
 
     def size_figure(self, theme):
         height = 0.95 * len(self.labels) + 1.6
-        fig, axes = fx.frame(theme, 1, 2, 12.5, height, grid="x", sharey=True)
-        fig.subplots_adjust(wspace=0.08)
-        self.dots(axes[0][0], DOCUMENT, "percent", theme, fmt=lambda v: f"{v:.1f}%")
-        self.dots(axes[0][1], SPECTRA, "percent", theme, fmt=lambda v: f"{v:.1f}%")
-        for ax, title in ((axes[0][0], "Whole document"), (axes[0][1], "Spectra only")):
-            fx.panel_title(ax, title, theme)
-            fx.axis_label(ax, theme, x="archive size, % of the mzML")
-            ax.xaxis.set_major_formatter(fx.FuncFormatter(lambda v, _: f"{v:g}%"))
+        fig, axes = fx.frame(theme, 1, 1, 12.5, height, grid="x")
+        ax = axes[0][0]
+        self.dots(ax, EVERY, "percent", theme, fmt=lambda v: f"{v:.1f}%")
+        fx.axis_label(ax, theme, x="archive size, % of the mzML")
+        ax.xaxis.set_major_formatter(fx.FuncFormatter(lambda v, _: f"{v:g}%"))
         fx.finish(fig, self.bench / "summary" / "01-size", theme, "Archive size on each input",
-                  "Smaller is better. Whole document: the archive restores the mzML file, byte exact or, for mzarc "
-                  "lossy, with bounded spectrum error. Spectra only: the archive restores the Dump V1 fields. "
-                  "mzarc's value labeled.",
-                  handles=self.handles(theme, DOCUMENT + SPECTRA))
+                  "Smaller is better. The archives restore the mzML file byte for byte, but MScompress its values in "
+                  "other bytes, and mzarc lossy with bounded error in the peaks. mzarc exact's size labeled.",
+                  handles=self.handles(theme, EVERY))
 
     def speed_figure(self, theme):
         height = 0.95 * len(self.labels) + 1.6
         fig, axes = fx.frame(theme, 1, 2, 12.5, height, grid="x", sharey=True)
         fig.subplots_adjust(wspace=0.08)
-        tools = ["mzarc exact", "gzip -6", "zstd -3", "xz -6", "mzarc spectra", "MScompress"]
         for ax, key, title in ((axes[0][0], "enc_rate", "Encode"), (axes[0][1], "dec_rate", "Decode")):
-            self.dots(ax, tools, key, theme, log=True, fmt=lambda v: f"{v:.0f}")
+            self.dots(ax, LOSSLESS, key, theme, log=True, fmt=lambda v: f"{v:.0f}")
             fx.panel_title(ax, title, theme)
             fx.axis_label(ax, theme, x="MiB of mzML per second, log scale")
         fx.finish(fig, self.bench / "summary" / "02-speed", theme, "Speed on each input",
-                  "Faster is right. The mzML size over the median wall time, every tool on one thread; mzarc "
-                  "spectra counts its mzarc dump conversion. mzarc exact's speed labeled.",
-                  handles=self.handles(theme, tools))
+                  "Faster is right. The mzML size over the median wall time, every tool on one thread. "
+                  "mzarc exact's speed labeled.",
+                  handles=self.handles(theme, LOSSLESS))
 
     def memory_figure(self, theme):
         height = 0.95 * len(self.labels) + 1.6
         fig, axes = fx.frame(theme, 1, 2, 12.5, height, grid="x", sharey=True)
         fig.subplots_adjust(wspace=0.08)
-        tools = ["mzarc exact", "gzip -6", "zstd -3", "xz -6", "mzarc spectra", "MScompress"]
         for ax, key, title in ((axes[0][0], "enc_rss", "Encode"), (axes[0][1], "dec_rss", "Decode")):
-            self.dots(ax, tools, key, theme, log=True, fmt=lambda v: f"{v:.2g}")
+            self.dots(ax, LOSSLESS, key, theme, log=True, fmt=lambda v: f"{v:.2g}")
             fx.panel_title(ax, title, theme)
             fx.axis_label(ax, theme, x="peak RSS (MiB), log scale")
         fx.finish(fig, self.bench / "summary" / "03-memory", theme, "Peak memory on each input",
-                  "Lower is better. Median peak resident set size; mzarc spectra shows the larger of its two steps. "
-                  "mzarc exact's value labeled.",
-                  handles=self.handles(theme, tools))
+                  "Lower is better. Median peak resident set size. mzarc exact's value labeled.",
+                  handles=self.handles(theme, LOSSLESS))
 
     # ---- text ---------------------------------------------------------------
 
@@ -164,7 +156,9 @@ class Summary:
         """Every place a single-threaded peer beats the matching mzarc row, by input."""
         lines = []
         for label in self.labels:
-            for peer in EXACT_PEERS:
+            for peer in PEERS:
+                if self.value(label, peer, "bytes") is None:
+                    continue
                 for key, words in (("bytes", "is smaller"), ("enc_rate", "encodes faster"),
                                    ("dec_rate", "decodes faster")):
                     own, other = self.value(label, "mzarc exact", key), self.value(label, peer, key)
@@ -175,24 +169,13 @@ class Summary:
                                      f"({ratio:.2f}x)." if key != "bytes" else
                                      f"- **{label}:** `{peer}` is {100 * (own - other) / own:.1f}% smaller than "
                                      "`mzarc exact`.")
-            own, other = self.data[label]["rows"]["mzarc spectra"], self.data[label]["rows"]["MScompress"]
-            if other is None:
-                continue
-            if other["bytes"] < own["bytes"]:
-                lines.append(f"- **{label}:** `MScompress -t1` is {100 * (own['bytes'] - other['bytes']) / own['bytes']:.1f}% "
-                             "smaller than `mzarc spectra`.")
-            for key, words in (("enc_rate", "encodes"), ("dec_rate", "decodes")):
-                if other[key] > own[key]:
-                    lines.append(f"- **{label}:** `MScompress -t1` {words} faster than `mzarc spectra` "
-                                 f"({other[key] / own[key]:.2f}x).")
         return lines or ["- Nowhere on these inputs."]
 
     def write(self):
         out = ["<!-- markdownlint-disable MD013 MD033 MD041 -->", "", "# Benchmarks", "",
                f"How mzarc compares with the tools people use to shrink mzML files, on {in_words(len(self.inputs))} inputs of different "
                "shapes. Every method reads the mzML file and every size and speed is relative to it, so the rows "
-               "compare directly. Each input's report holds the detail: the parallel runs, timing spread, the "
-               "steps of the spectra path, and the commands that check an archive.", ""]
+               "compare directly. Each input's report holds the detail: the parallel runs and the timing spread.", ""]
         out += self.table(["Input", "Dataset", "Shape", "mzML (MiB)", "Spectra", "Peaks"], [
             [f"[{i['label']}]", i["dataset"], i["shape"],
              num(fx.mib(int(self.data[i["label"]]["ctx"]["mzml_bytes"]))),
@@ -200,31 +183,27 @@ class Summary:
             for i in self.inputs], left=3)
         out += ["", "## Size", "", fx.picture("summary/01-size", "Archive size as a share of the mzML, per input "
                                               "and tool"), ""]
-        out += self.table(["Input"] + DOCUMENT + SPECTRA, [
-            [label] + [cell(self.value(label, tool, "percent"), pct) for tool in DOCUMENT + SPECTRA]
+        out += self.table(["Input"] + EVERY, [
+            [label] + [cell(self.value(label, tool, "percent"), pct) for tool in EVERY]
             for label in self.labels])
-        out += ["", "- Archive size as a share of the mzML file. The first five restore the whole document, byte "
-                "exact except `mzarc lossy`; `mzarc spectra` and MScompress restore the spectra only.",
+        out += ["", "- Archive size as a share of the mzML file. The first four restore the document byte for byte, "
+                "MScompress one with the same values in other bytes.",
                 "- `mzarc lossy` keeps m/z and intensity within the format's bounds; each report gives the largest "
                 "error observed."] + self.failures() + [""]
-        tools = ["mzarc exact", "gzip -6", "zstd -3", "xz -6", "mzarc spectra", "MScompress"]
         out += ["## Speed", "", fx.picture("summary/02-speed", "Encode and decode speed per input and tool"), ""]
         for key, words in (("enc_rate", "Encode"), ("dec_rate", "Decode")):
-            out += self.table([f"{words} (MiB/s)"] + tools, [
-                [label] + [cell(self.value(label, tool, key), lambda v: num(v, 1)) for tool in tools] for label in self.labels])
+            out += self.table([f"{words} (MiB/s)"] + LOSSLESS, [
+                [label] + [cell(self.value(label, tool, key), lambda v: num(v, 1)) for tool in LOSSLESS] for label in self.labels])
             out += [""]
-        out += ["- MiB of mzML per second at the median wall time, every tool on one thread.",
-                "- `mzarc spectra` includes `mzarc dump`, the mzML conversion, in its encode; it decodes to Dump V1 "
-                "records, where MScompress writes an mzML document.", ""]
+        out += ["- MiB of mzML per second at the median wall time, every tool on one thread.", ""]
         out += ["## Memory", "", fx.picture("summary/03-memory", "Peak memory per input and tool"), ""]
         for key, words in (("enc_rss", "Encode"), ("dec_rss", "Decode")):
-            out += self.table([f"{words} RSS (MiB)"] + tools, [
-                [label] + [cell(self.value(label, tool, key), num) for tool in tools] for label in self.labels])
+            out += self.table([f"{words} RSS (MiB)"] + LOSSLESS, [
+                [label] + [cell(self.value(label, tool, key), num) for tool in LOSSLESS] for label in self.labels])
             out += [""]
-        out += ["- Median peak resident set size; `mzarc spectra` shows the larger of its two steps.", ""]
+        out += ["- Median peak resident set size.", ""]
         out += ["## Where mzarc is not best", "",
-                "Each single-threaded general-purpose compressor against `mzarc exact`, and MScompress against "
-                "`mzarc spectra`:", ""]
+                "Each peer on one thread against `mzarc exact`:", ""]
         out += self.not_best()
         out += ["", "## How the numbers are taken", "",
                 "- `bench/run.sh` measures one input: it builds the stripped ReleaseFast binary, checks every "
@@ -232,9 +211,8 @@ class Summary:
                 "fixed number of samples: five on inputs under 100 MB, three on larger ones).",
                 "- Every tool runs in the same batch on the same host, so they share its load; each report records "
                 "the load average and flags timings whose spread is wide.",
-                "- The whole-document archives must restore the mzML byte for byte. The spectra-only archives must "
-                "restore the Dump V1 of the mzML byte for byte. The lossy archives must pass `mzarc validate` in "
-                "their mode.",
+                "- `cmp` checks the archives that restore the mzML byte for byte. For MScompress and the lossy archive, "
+                "`validation/compare.zig` compares every array of the restored file with the original.",
                 "- mzarc is single-threaded. Each report adds pigz, zstd, xz, and MScompress on four workers, "
                 "marked `[P]`.", ""]
         out += ["## Run it", "", "```bash", "bash bench/setup.sh          # bench/venv for the report and figures",

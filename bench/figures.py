@@ -6,9 +6,9 @@ edges stay crisp and the file stays small. A README shows the pair through `<pic
 reader sees the version that matches their theme.
 
 Color carries one meaning: mzarc is the orange accent, every other tool is neutral ink. Marker
-shape carries the archive's contract (circle: the whole document, byte exact; square: spectra
-only; diamond: lossy), and a hollow marker is a parallel run. Every mark also carries a direct
-label, so no reading depends on color alone.
+shape carries the archive's contract (circle: the whole document, byte exact; square: the same
+values in other bytes; diamond: lossy), and a hollow marker is a parallel run. Every mark also
+carries a direct label, so no reading depends on color alone.
 """
 
 import csv
@@ -39,7 +39,7 @@ THEMES = {
 # The contract each archive keeps, its marker, and the words a legend uses for it.
 KINDS = {
     "exact": ("o", "whole document, byte exact"),
-    "spectra": ("s", "spectra only (Dump V1 fields)"),
+    "values": ("s", "same values, other bytes"),
     "lossy": ("D", "lossy, within bounds"),
 }
 
@@ -57,13 +57,12 @@ def read_context(path):
         return {row[0]: row[1] for row in csv.reader(f, delimiter="\t") if row}
 
 
-# Columns record_row and record_steps_row write in bench/run.sh.
+# Columns record_row writes in bench/run.sh.
 ROW_COLUMNS = [
     "method", "threads", "validation", "bytes", "percent",
     "enc_ms", "enc_iqr", "enc_rate", "enc_rss", "dec_ms", "dec_iqr", "dec_rate", "dec_rss",
     "enc_mean", "enc_sd", "dec_mean", "dec_sd", "enc_ins", "dec_ins", "input_bytes",
 ]
-STEP_COLUMNS = ["step", "input_bytes", "output_bytes", "ms", "iqr", "rate", "rss", "ins"]
 ERROR_COLUMNS = ["method", "mz_error", "log_error", "limit", "arrays"]
 
 
@@ -72,7 +71,7 @@ def load_result(directory):
     d = Path(directory)
     ctx = read_context(d / "context.tsv")
     sections = {}
-    for kind in ("exact", "spectra", "lossy"):
+    for kind in ("exact", "values", "lossy"):
         rows = read_rows(d / f"{kind}.tsv", ROW_COLUMNS)
         for r in rows:
             for k in ROW_COLUMNS[3:]:
@@ -80,15 +79,11 @@ def load_result(directory):
             r["kind"] = kind
             r["parallel"] = "[P]" in r["method"]
         sections[kind] = rows
-    steps = read_rows(d / "steps.tsv", STEP_COLUMNS)
-    for r in steps:
-        for k in STEP_COLUMNS[1:]:
-            r[k] = float(r[k]) if r[k] != "" else None
     errors = read_rows(d / "lossy-errors.tsv", ERROR_COLUMNS)
     # Peer methods the run could not measure, with the reason; absent in older runs.
     failed = d / "failures.tsv"
     ctx["failures"] = read_rows(failed, ["method", "reason"]) if failed.exists() else []
-    return ctx, sections, steps, errors
+    return ctx, sections, errors
 
 
 def is_mzarc(method):

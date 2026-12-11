@@ -2,8 +2,8 @@
 
     bench/venv/bin/python -I bench/report.py RUN_DIR [--sanity]
 
-RUN_DIR holds what bench/run.sh measured: context.tsv, exact.tsv, spectra.tsv, lossy.tsv,
-lossy-errors.tsv, and steps.tsv. This writes RUN_DIR/report.md and, unless --sanity, the figure
+RUN_DIR holds what bench/run.sh measured: context.tsv, exact.tsv, values.tsv, lossy.tsv, and
+lossy-errors.tsv. This writes RUN_DIR/report.md and, unless --sanity, the figure
 pairs under RUN_DIR/figures/. Every number in the report comes from those rows; the tables round
 them, the TSV files keep full precision.
 """
@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import figures as fx  # noqa: E402
 
+RESTORES = {"exact": "same bytes", "values": "same values", "lossy": "within bounds"}
 SPREAD_LIMIT = 5.0  # an IQR above this share of the median marks a timing to repeat
 
 
@@ -23,6 +24,11 @@ def pct(value):
 
 def num(value, digits=2):
     return f"{value:,.{digits}f}"
+
+
+def error(text):
+    """'0.000642642932' -> '0.000643', and a plain 0 for no error."""
+    return f"{float(text):.6f}" if float(text) else "0"
 
 
 def threads(cls):
@@ -51,21 +57,12 @@ def versus(own, other):
     return f"{100 * (own - other) / other:.2f}% larger than"
 
 
-def times(own, other):
-    """How many times faster `own` is than `other`, as words."""
-    ratio = own / other
-    if ratio >= 1:
-        return f"{ratio:.2f}x the speed of"
-    return f"{1 / ratio:.2f}x slower than"
-
-
 class Report:
     def __init__(self, directory, sanity):
         self.dir = Path(directory)
         self.sanity = sanity
-        self.ctx, self.sections, self.steps, self.errors = fx.load_result(self.dir)
+        self.ctx, self.sections, self.errors = fx.load_result(self.dir)
         self.mzml_bytes = int(self.ctx["mzml_bytes"])
-        self.dump_bytes = int(self.ctx["dump_bytes"])
         self.workers = self.ctx["threads"]
         self.lines = []
 
@@ -100,38 +97,30 @@ class Report:
             f"{num(exact['enc_rate'])} MiB/s and decodes at {num(exact['dec_rate'])} MiB/s, {standing(enc_rank, dec_rank)} "
             f"among the {len(single) + 1} single-threaded methods ({fastest}), with "
             f"{num(exact['enc_rss'])} and {num(exact['dec_rss'])} MiB peak RSS.")
-        spectra = self.row("spectra", "mzarc spectra")
-        ms = self.row("spectra", "MScompress -t1")
-        dump = next(s for s in self.steps if s["step"] == "mzarc dump")
+        ms = self.row("values", "MScompress -t1")
         if ms is None:
-            self.out(
-                f"- **Spectra only:** `mzarc dump` then `mzarc encode` keep the Dump V1 fields in "
-                f"{num(fx.mib(spectra['bytes']))} MiB, {pct(spectra['percent'])} of the mzML. Counting the "
-                f"{num(dump['ms'] / 1000, 3)} s conversion, the path runs at {num(spectra['enc_rate'])} MiB/s of mzML. "
-                f"`MScompress -t1` is not measured on this input (see Not measured).")
+            self.out("- **Same values, other bytes:** `MScompress -t1` is not measured on this input (see Not measured).")
         else:
             self.out(
-                f"- **Spectra only:** `mzarc dump` then `mzarc encode` keep the Dump V1 fields in "
-                f"{num(fx.mib(spectra['bytes']))} MiB, {pct(spectra['percent'])} of the mzML, "
-                f"{versus(spectra['bytes'], ms['bytes'])} `MScompress -t1` ({pct(ms['percent'])}). Counting the "
-                f"{num(dump['ms'] / 1000, 3)} s conversion, the path runs at {num(spectra['enc_rate'])} MiB/s of mzML, "
-                f"{times(spectra['enc_rate'], ms['enc_rate'])} `MScompress -t1`; decoding returns Dump V1 records, "
-                f"where MScompress writes an mzML document.")
+                f"- **Same values, other bytes:** `MScompress -t1` writes {num(fx.mib(ms['bytes']))} MiB, "
+                f"{pct(ms['percent'])} of the mzML, and restores the values but not the bytes. `mzarc exact` is "
+                f"{versus(exact['bytes'], ms['bytes'])} that, encodes {exact['enc_rate'] / ms['enc_rate']:.1f} times as "
+                f"fast, and decodes {exact['dec_rate'] / ms['dec_rate']:.0f} times as fast.")
         lossy = self.row("lossy", "mzarc lossy")
         err = {e["method"]: e for e in self.errors}["mzarc lossy"]
-        mz = ("m/z unchanged (its arrays hold f32 values, which the profile restores exactly)"
-              if float(err["mz_error"]) == 0 else f"m/z {err['mz_error']} Da")
+        mz = ("every m/z is unchanged, because the arrays hold f32 values"
+              if float(err["mz_error"]) == 0 else f"m/z is off by {error(err['mz_error'])} Da at most")
         self.out(
-            f"- **Lossy:** the lossy document archive is {pct(lossy['percent'])} of the mzML, "
-            f"{versus(lossy['bytes'], exact['bytes'])} the exact archive. Largest observed errors: {mz}, and log1p "
-            f"intensity {err['log_error']} against a format-wide limit of {err['limit']}.")
+            f"- **Lossy:** the lossy archive is {pct(lossy['percent'])} of the mzML, "
+            f"{versus(lossy['bytes'], exact['bytes'])} the exact archive. After a round trip {mz}, and `log1p` of an "
+            f"intensity is off by {error(err['log_error'])} at most.")
 
     def main_table(self, rows):
         self.out(
-            "| Method | Threads | Size (MiB) | % of mzML | Encode MiB/s | Decode MiB/s | Encode RSS (MiB) | Decode RSS (MiB) |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            "| Method | Threads | Restores | Size (MiB) | % of mzML | Encode MiB/s | Decode MiB/s | Encode RSS (MiB) | Decode RSS (MiB) |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for r in rows:
-            self.out(f"| {r['method']} | {threads(r['threads'])} | {num(fx.mib(r['bytes']))} | {pct(r['percent'])} | "
+            self.out(f"| {r['method']} | {threads(r['threads'])} | {RESTORES[r['kind']]} | {num(fx.mib(r['bytes']))} | {pct(r['percent'])} | "
                      f"{num(r['enc_rate'])} | {num(r['dec_rate'])} | {num(r['enc_rss'])} | {num(r['dec_rss'])} |")
         self.out("")
 
@@ -145,7 +134,7 @@ class Report:
         self.out("")
 
     def spread(self):
-        rows = [r for kind in ("exact", "spectra", "lossy") for r in self.sections[kind]]
+        rows = self.all_rows()
         noisy = []
         for r in rows:
             for side in ("enc", "dec"):
@@ -171,60 +160,32 @@ class Report:
         else:
             self.out(f"# {name}", "",
                      f"{num(fx.mib(self.mzml_bytes))} MiB of mzML holding {int(c['spectra']):,} spectra "
-                     f"({int(c['ms1']):,} MS1, {int(c['ms2']):,} MS2) and {int(c['peaks']):,} peaks. Every method "
+                     f"and {int(c['peaks']):,} peaks. Every method "
                      "reads this file and every percentage and speed is relative to its size, so the rows compare "
-                     "directly; what each archive restores differs by section.", "",
+                     "directly.", "",
                      "## Key findings", "")
             self.findings()
             self.out("", fx.picture("figures/tradeoff", "Archive size against encode and decode speed for every "
                                     "method on this file"), "")
-        self.out("## Whole document, byte exact", "",
-                 "Each archive restores the mzML file byte for byte, checked with `cmp` before and after timing. "
-                 "gzip, pigz, zstd, and xz are general-purpose compressors; mzarc's exact archive models the "
-                 "document's spectrum arrays.", "")
-        self.main_table(self.sections["exact"])
-        self.timing_table(self.sections["exact"])
-        self.out("## Spectra only", "",
-                 "These archives keep the spectra, not the document. `mzarc spectra` is `mzarc dump` (mzML to "
-                 "Dump V1) followed by `mzarc encode`; its encode time is the sum of the two measured steps, and "
-                 "its decode returns the Dump V1 records. MScompress reads the mzML directly and decodes to an mzML "
-                 "document. Both are checked by converting what they restore to Dump V1 and comparing it byte for "
-                 "byte with the reference dump.", "")
-        self.main_table(self.sections["spectra"])
-        self.timing_table(self.sections["spectra"])
+        self.out("## Archives", "",
+                 "The column Restores says what comes back: the same bytes, the same values in other bytes, or "
+                 "values within the limits of the lossy mode. `cmp` checks the first, and `validation/compare.zig` "
+                 "the other two, by comparing every array of the restored file with the original.", "")
+        self.main_table(self.all_rows())
+        self.timing_table(self.all_rows())
         if self.ctx["failures"]:
-            self.out("Not measured, because the method's own output failed the check above:", "")
+            self.out("Not measured, because the method's own output failed its check:", "")
             for f in self.ctx["failures"]:
                 self.out(f"- `{f['method']}`: {f['reason']}.")
             self.out("")
-        self.out("## Lossy archives", "",
-                 "The lossy archives trade bounded m/z and intensity error for size; the exact archive is the "
-                 "first row for reference. `mzarc spectra lossy` adds the measured `mzarc dump` to its encode, like "
-                 "`mzarc spectra`.", "",
-                 "| Method | Validation | Size (MiB) | % of mzML | Encode MiB/s | Decode MiB/s | Encode RSS (MiB) | Decode RSS (MiB) |",
-                 "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for r in [self.row("exact", "mzarc exact")] + self.sections["lossy"]:
-            self.out(f"| {r['method']} | {r['validation']} | {num(fx.mib(r['bytes']))} | {pct(r['percent'])} | "
-                     f"{num(r['enc_rate'])} | {num(r['dec_rate'])} | {num(r['enc_rss'])} | {num(r['dec_rss'])} |")
-        self.out("", "Largest errors `mzarc validate` observed after the timed runs:", "")
+        self.out("## Errors of the lossy archive", "",
+                 "The largest error in the whole file, and what the format allows there:", "")
         for e in self.errors:
-            self.out(f"- `{e['method']}`: m/z {e['mz_error']} Da, log1p intensity {e['log_error']} "
-                     f"(format-wide limit {e['limit']}); arrays transformed: {e['arrays']}.")
-        self.out("", "The document profile keeps an array exact when the profile cannot hold it: 32-bit m/z, "
-                 "unsupported compression, negative or non-finite intensity. A transformed f64 m/z array whose values "
-                 "are all f32 decodes to its source values exactly. Errors are measured over the values that changed.",
-                 "")
-        self.out("## Steps of the spectra path", "",
-                 "Each step of `mzarc spectra`, then the commands that check and describe its round trip. "
-                 "`validate` reads both dumps, so its input counts both; every command reads one record or one "
-                 "block at a time.", "",
-                 "| Step | Input (MiB) | Output (MiB) | Median (ms) | IQR (ms) | Input MiB/s | Peak RSS (MiB) |",
-                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for s in self.steps:
-            output = num(fx.mib(s["output_bytes"])) if s["output_bytes"] else "-"
-            self.out(f"| `{s['step']}` | {num(fx.mib(s['input_bytes']))} | {output} | {num(s['ms'], 1)} | "
-                     f"{num(s['iqr'], 1)} | {num(s['rate'])} | {num(s['rss'])} |")
-        self.out("")
+            self.out(f"- m/z: {error(e['mz_error'])} of 0.000001 Da",
+                     f"- `log1p` of an intensity: {error(e['log_error'])} of {error(e['limit'])}",
+                     f"- Arrays coded with loss: {e['arrays']}; the others stay exact")
+        self.out("", "The lossy mode keeps an array exact when it cannot hold it: 32-bit m/z, unsupported compression, "
+                 "negative or non-finite intensity. A 64-bit m/z array whose values are all f32 comes back exact.", "")
         if not self.sanity:
             self.out(fx.picture("figures/memory", "Peak RSS of every method on this file, encode and decode"), "")
         samples = int(c["samples"])
@@ -240,23 +201,16 @@ class Report:
                  f"- Parallel rows: {self.workers} workers, marked `[P]`; the Threads column gives encode / decode",
                  "- Timing: median wall time with its interquartile range (IQR); MiB/s is the mzML size divided by "
                  "the median",
-                 "- Peak RSS: median zebrac direct-child RSS; for a summed path, the larger step's",
+                 "- Peak RSS: median zebrac direct-child RSS",
                  self.spread(), "")
         self.out("## Validation boundaries", "",
                  "- `mzarc exact`, gzip, pigz, zstd, and xz reproduce the mzML file byte for byte.",
-                 "- `mzarc spectra` reproduces the reference Dump V1 byte for byte, and `mzarc validate "
-                 "--mode=lossless` accepts it.",
-                 "- MScompress reproduces the fields Dump V1 keeps, not necessarily the document bytes: its decoded "
-                 "mzML goes through `mzarc dump` and must equal the reference dump byte for byte.",
-                 "- `mzarc lossy` passes `mzarc validate --mode=mzml-lossy` on the Dump V1 of its decoded document: "
-                 "every peak is unchanged or carries the same transform within the same limit. The archive restores "
-                 "every other document byte; the test suite checks that.",
-                 "- `mzarc spectra lossy` passes `mzarc validate --mode=lossy`: metadata exact, every m/z equal to its "
-                 "quantized value, and intensity within the format-wide log1p limit.", "")
+                 "- MScompress restores every array with the same values, not necessarily the document's bytes.",
+                 "- `mzarc lossy` restores every peak unchanged or within its limit, and every other byte of the "
+                 "document; the test suite checks the latter.", "")
         self.out("## Limits", "",
                  "- One file and one acquisition shape; the benchmark index compares several.",
-                 "- The lossy rows trade bounded spectrum error for size; compare them with each other and with the "
-                 "exact archive, not as lossless results.",
+                 "- The lossy row trades bounded spectrum error for size; it is no lossless result.",
                  "- The runner does not clear filesystem caches, randomize operation order, isolate CPUs, or control "
                  "system load and CPU frequency. The load average and spread lines show how quiet the run was.",
                  "- Wall time and RSS are measurements from one host, not portable guarantees.", "")
@@ -264,18 +218,16 @@ class Report:
                  f"- mzarc: `v{c['mzarc']}` at `{c['commit']}`; Zig `{c['zig']}`; mzML reading by zmz `{c['zmz']}`",
                  f"- Measurement: `{c['zebrac']}`",
                  f"- General-purpose compressors: `{c['gzip']}`; `{c['pigz']}`; `{c['zstd']}`; `{c['xz']}`",
-                 f"- Spectra compressor: `{c['mscompress']}`",
+                 f"- Peer for mass spectra: `{c['mscompress']}`",
                  f"- Report: `{c['jq']}`; `{c['matplotlib']}`", "")
         self.out("## Machine-readable rows", "",
                  "The full-precision rows sit beside this report; the tables above round them."
                  + (" They are sanity output, not benchmark evidence." if self.sanity else ""), "",
-                 "- [exact.tsv](exact.tsv), [spectra.tsv](spectra.tsv), [lossy.tsv](lossy.tsv): method, threads, "
+                 "- [exact.tsv](exact.tsv), [values.tsv](values.tsv), [lossy.tsv](lossy.tsv): method, threads, "
                  "validation, artifact bytes, percent of mzML, encode median, IQR (ms), MiB/s, RSS (MiB), the same "
                  "four for decode, encode and decode mean and SD (ms), median instructions, and mzML bytes.",
                  "- [lossy-errors.tsv](lossy-errors.tsv): method, max m/z error (Da), max log1p intensity error, "
-                 "format-wide log1p limit, arrays transformed.",
-                 "- [steps.tsv](steps.tsv): step, input bytes, output bytes, median and IQR (ms), input MiB/s, "
-                 "peak RSS (MiB), median instructions.",
+                 "its limit, arrays transformed.",
                  "- [context.tsv](context.tsv): the run context and tool versions above.")
         text = "\n".join(align_tables(self.lines)) + "\n"
         (self.dir / "report.md").write_text(text)
@@ -283,7 +235,7 @@ class Report:
     # ---- figures ------------------------------------------------------------
 
     def all_rows(self):
-        return [r for kind in ("exact", "spectra", "lossy") for r in self.sections[kind]]
+        return [r for kind in ("exact", "values", "lossy") for r in self.sections[kind]]
 
     def tradeoff(self, theme):
         rows = [r for r in self.all_rows() if not r["parallel"] and r["method"] != "pigz -6 -p1"]
@@ -309,7 +261,7 @@ class Report:
                   f"{num(fx.mib(self.mzml_bytes))} MiB mzML, {int(c['spectra']):,} spectra. Median of "
                   f"{c['samples']} run{'s' if c['samples'] != '1' else ''} after one warmup; speed is the mzML size over wall time, so every method "
                   "shares one scale. Lower right is better. Single-threaded runs; the tables add the parallel ones.",
-                  handles=fx.legend_handles(theme, ["exact", "spectra", "lossy"], parallel=False))
+                  handles=fx.legend_handles(theme, ["exact", "values", "lossy"], parallel=False))
 
     def memory(self, theme):
         t = fx.THEMES[theme]
@@ -336,8 +288,8 @@ class Report:
         axes[0][0].set_yticklabels([r["method"] for r in rows], fontsize=8.5, color=t["ink"])
         fx.finish(fig, self.dir / "figures" / "memory", theme,
                   f"Peak memory: {self.ctx['source_name']}",
-                  "Median peak resident set size of each process; a summed spectra path shows its larger step.",
-                  handles=fx.legend_handles(theme, ["exact", "spectra", "lossy"]))
+                  "Median peak resident set size of each process.",
+                  handles=fx.legend_handles(theme, ["exact", "values", "lossy"]))
 
     def draw(self):
         (self.dir / "figures").mkdir(exist_ok=True)

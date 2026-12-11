@@ -93,6 +93,21 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(mzarc_cli);
 
+    // --- The checker of the benchmark, which the package leaves out ---
+
+    const compare_module = b.createModule(.{
+        .root_source_file = b.path("validation/compare.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zmz", .module = zmz }},
+    });
+    const compare = b.addInstallArtifact(b.addExecutable(.{ .name = "compare", .root_module = compare_module }), .{
+        .dest_dir = .{ .override = .{ .custom = "validation" } },
+    });
+    const compare_step = b.step("compare", "Build and test the comparison of two mzML files, zig-out/validation/compare");
+    compare_step.dependOn(&compare.step);
+    compare_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compare_module })).step);
+
     // --- Verification ---
 
     const test_roots = [_][]const u8{

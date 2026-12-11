@@ -20,6 +20,7 @@ Three changes need action:
 - **`inspect`** no longer prints `kind`, because there is only one kind of archive.
 - **Speed** (`encode`, `decode`): exact archives are faster to write and to read on CPUs without AVX2.
 - **Program**: 1.6 MB, from 1.9 MB.
+- **Benchmark**: the pages show the archives of mzML files only. The numbers are those of 0.5.0. MScompress is compared by the values it restores.
 
 ### Removed
 

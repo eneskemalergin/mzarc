@@ -2,7 +2,7 @@
 
 # Benchmarks
 
-How mzarc compares with the tools people use to shrink mzML files, on three inputs of different shapes. Every method reads the mzML file and every size and speed is relative to it, so the rows compare directly. Each input's report holds the detail: the parallel runs, timing spread, the steps of the spectra path, and the commands that check an archive.
+How mzarc compares with the tools people use to shrink mzML files, on three inputs of different shapes. Every method reads the mzML file and every size and speed is relative to it, so the rows compare directly. Each input's report holds the detail: the parallel runs and the timing spread.
 
 | Input       | Dataset   | Shape                     | mzML (MiB) | Spectra |      Peaks |
 | ----------- | --------- | ------------------------- | ---------: | ------: | ---------: |
@@ -20,13 +20,13 @@ How mzarc compares with the tools people use to shrink mzML files, on three inpu
   </picture>
 </p>
 
-| Input     | mzarc exact | gzip -6 | zstd -3 |  xz -6 | mzarc lossy | mzarc spectra | MScompress |
-| --------- | ----------: | ------: | ------: | -----: | ----------: | ------------: | ---------: |
-| 15HCD     |      30.00% |  32.14% |  31.27% | 30.96% |      20.56% |        19.14% |     28.63% |
-| KOR2491   |      70.99% |  73.49% |  72.49% | 71.99% |      44.44% |       109.89% |     66.94% |
-| crosslink |      70.61% |  71.84% |  71.05% | 71.99% |      15.78% |        75.11% |     73.58% |
+| Input     | mzarc exact | gzip -6 | zstd -3 |  xz -6 | MScompress | mzarc lossy |
+| --------- | ----------: | ------: | ------: | -----: | ---------: | ----------: |
+| 15HCD     |      30.00% |  32.14% |  31.27% | 30.96% |     28.63% |      20.56% |
+| KOR2491   |      70.99% |  73.49% |  72.49% | 71.99% |     66.94% |      44.44% |
+| crosslink |      70.61% |  71.84% |  71.05% | 71.99% |     73.58% |      15.78% |
 
-- Archive size as a share of the mzML file. The first five restore the whole document, byte exact except `mzarc lossy`; `mzarc spectra` and MScompress restore the spectra only.
+- Archive size as a share of the mzML file. The first four restore the document byte for byte, MScompress one with the same values in other bytes.
 - `mzarc lossy` keeps m/z and intensity within the format's bounds; each report gives the largest error observed.
 
 ## Speed
@@ -39,20 +39,19 @@ How mzarc compares with the tools people use to shrink mzML files, on three inpu
   </picture>
 </p>
 
-| Encode (MiB/s) | mzarc exact | gzip -6 | zstd -3 | xz -6 | mzarc spectra | MScompress |
-| -------------- | ----------: | ------: | ------: | ----: | ------------: | ---------: |
-| 15HCD          |       303.4 |    58.9 |   332.5 |   5.3 |         164.4 |       84.3 |
-| KOR2491        |       319.1 |    23.9 |   398.4 |   2.2 |          71.1 |       35.5 |
-| crosslink      |       434.1 |    25.6 |   472.7 |   2.5 |         110.9 |       67.9 |
+| Encode (MiB/s) | mzarc exact | gzip -6 | zstd -3 | xz -6 | MScompress |
+| -------------- | ----------: | ------: | ------: | ----: | ---------: |
+| 15HCD          |       303.4 |    58.9 |   332.5 |   5.3 |       84.3 |
+| KOR2491        |       319.1 |    23.9 |   398.4 |   2.2 |       35.5 |
+| crosslink      |       434.1 |    25.6 |   472.7 |   2.5 |       67.9 |
 
-| Decode (MiB/s) | mzarc exact | gzip -6 | zstd -3 | xz -6 | mzarc spectra | MScompress |
-| -------------- | ----------: | ------: | ------: | ----: | ------------: | ---------: |
-| 15HCD          |       891.0 |   424.9 |   938.6 |  83.1 |         505.5 |       13.2 |
-| KOR2491        |       670.8 |   216.5 |   650.7 |  38.3 |         157.7 |        3.6 |
-| crosslink      |       832.1 |   248.5 |   638.0 |  37.6 |         247.4 |       10.4 |
+| Decode (MiB/s) | mzarc exact | gzip -6 | zstd -3 | xz -6 | MScompress |
+| -------------- | ----------: | ------: | ------: | ----: | ---------: |
+| 15HCD          |       891.0 |   424.9 |   938.6 |  83.1 |       13.2 |
+| KOR2491        |       670.8 |   216.5 |   650.7 |  38.3 |        3.6 |
+| crosslink      |       832.1 |   248.5 |   638.0 |  37.6 |       10.4 |
 
 - MiB of mzML per second at the median wall time, every tool on one thread.
-- `mzarc spectra` includes `mzarc dump`, the mzML conversion, in its encode; it decodes to Dump V1 records, where MScompress writes an mzML document.
 
 ## Memory
 
@@ -64,36 +63,36 @@ How mzarc compares with the tools people use to shrink mzML files, on three inpu
   </picture>
 </p>
 
-| Encode RSS (MiB) | mzarc exact | gzip -6 | zstd -3 | xz -6 | mzarc spectra | MScompress |
-| ---------------- | ----------: | ------: | ------: | ----: | ------------: | ---------: |
-| 15HCD            |        8.98 |    1.82 |    5.34 | 94.85 |          9.04 |     254.54 |
-| KOR2491          |        5.05 |    1.88 |    5.15 | 94.91 |         20.57 |     288.96 |
-| crosslink        |        6.30 |    1.83 |    5.15 | 94.91 |         32.88 |     630.95 |
+| Encode RSS (MiB) | mzarc exact | gzip -6 | zstd -3 | xz -6 | MScompress |
+| ---------------- | ----------: | ------: | ------: | ----: | ---------: |
+| 15HCD            |        8.98 |    1.82 |    5.34 | 94.85 |     254.54 |
+| KOR2491          |        5.05 |    1.88 |    5.15 | 94.91 |     288.96 |
+| crosslink        |        6.30 |    1.83 |    5.15 | 94.91 |     630.95 |
 
-| Decode RSS (MiB) | mzarc exact | gzip -6 | zstd -3 | xz -6 | mzarc spectra | MScompress |
-| ---------------- | ----------: | ------: | ------: | ----: | ------------: | ---------: |
-| 15HCD            |        4.55 |    1.64 |    4.64 | 10.09 |          6.83 |     256.68 |
-| KOR2491          |        3.45 |    1.65 |    4.61 | 10.16 |         15.24 |     450.73 |
-| crosslink        |        4.25 |    1.62 |    4.45 | 10.08 |         18.81 |     960.10 |
+| Decode RSS (MiB) | mzarc exact | gzip -6 | zstd -3 | xz -6 | MScompress |
+| ---------------- | ----------: | ------: | ------: | ----: | ---------: |
+| 15HCD            |        4.55 |    1.64 |    4.64 | 10.09 |     256.68 |
+| KOR2491          |        3.45 |    1.65 |    4.61 | 10.16 |     450.73 |
+| crosslink        |        4.25 |    1.62 |    4.45 | 10.08 |     960.10 |
 
-- Median peak resident set size; `mzarc spectra` shows the larger of its two steps.
+- Median peak resident set size.
 
 ## Where mzarc is not best
 
-Each single-threaded general-purpose compressor against `mzarc exact`, and MScompress against `mzarc spectra`:
+Each peer on one thread against `mzarc exact`:
 
 - **15HCD:** `zstd -3` encodes faster than `mzarc exact` (1.10x).
 - **15HCD:** `zstd -3` decodes faster than `mzarc exact` (1.05x).
+- **15HCD:** `MScompress` is 4.6% smaller than `mzarc exact`.
 - **KOR2491:** `zstd -3` encodes faster than `mzarc exact` (1.25x).
-- **KOR2491:** `MScompress -t1` is 39.1% smaller than `mzarc spectra`.
+- **KOR2491:** `MScompress` is 5.7% smaller than `mzarc exact`.
 - **crosslink:** `zstd -3` encodes faster than `mzarc exact` (1.09x).
-- **crosslink:** `MScompress -t1` is 2.0% smaller than `mzarc spectra`.
 
 ## How the numbers are taken
 
 - `bench/run.sh` measures one input: it builds the stripped ReleaseFast binary, checks every round trip before and after timing, and measures each operation with zebrac (one warmup, then a fixed number of samples: five on inputs under 100 MB, three on larger ones).
 - Every tool runs in the same batch on the same host, so they share its load; each report records the load average and flags timings whose spread is wide.
-- The whole-document archives must restore the mzML byte for byte. The spectra-only archives must restore the Dump V1 of the mzML byte for byte. The lossy archives must pass `mzarc validate` in their mode.
+- `cmp` checks the archives that restore the mzML byte for byte. For MScompress and the lossy archive, `validation/compare.zig` compares every array of the restored file with the original.
 - mzarc is single-threaded. Each report adds pigz, zstd, xz, and MScompress on four workers, marked `[P]`.
 
 ## Run it

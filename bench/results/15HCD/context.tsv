@@ -2,11 +2,8 @@ kind	benchmark
 source	<data root>/PXD075509/15HCD_1.mzML
 source_name	15HCD_1.mzML
 mzml_bytes	79221306
-dump_bytes	32273524
 spectra	9001
 peaks	2668458
-ms1	917
-ms2	8084
 measured	2026-12-04T05:11:33-07:00
 cpu	AMD Ryzen 9 3950X 16-Core Processor
 host	Linux 7.3.6-200.fc44.x86_64 x86_64 GNU/Linux
