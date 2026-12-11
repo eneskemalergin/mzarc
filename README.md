@@ -94,7 +94,7 @@ Decode and validate a lossless round trip:
 
 `validate` compares two Dump V1 files value by value. It does not check that `encode` would take them.
 
-The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. On x86-64 it also carries a copy of the exact archives' codec built for x86-64-v3 and uses it on CPUs that support that level; both copies write the same bytes. `-Dexact-v3=false` leaves the copy out, for a binary of 1.2 MB instead of 1.9 MB. Run `zig build` for a native-host Debug binary with symbols.
+The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. On x86-64 it also carries a copy of the codecs for exact mzML archives and Dump V1 archives built for x86-64-v3, and uses it on CPUs that support that level; both copies write the same bytes. `-Dx86-64-v3=false` leaves the copy out, for a binary of 1.2 MB instead of 2.1 MB. Run `zig build` for a native-host Debug binary with symbols.
 
 ## Benchmark
 

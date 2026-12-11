@@ -1,4 +1,5 @@
-//! Public surface of the block codec, which stores the spectra of a Dump V1 archive.
+//! Public surface of the block codec, which stores the spectra of a Dump V1 archive. It runs the
+//! codec on the best instance for this CPU (`v3.zig`).
 
 const std = @import("std");
 const crc32 = @import("crc32");
@@ -6,6 +7,8 @@ const RawSpectrum = @import("binary_reader").RawSpectrum;
 const common = @import("block_common.zig");
 const encoding = @import("block_encode.zig");
 const decoding = @import("block_decode.zig");
+const v3 = @import("v3");
+const boundary = @import("block_v3.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -33,23 +36,30 @@ pub const EncodedBlock = struct {
 /// Encodes blocks one after another in buffers it keeps. A block's bytes do not depend on the
 /// blocks before it.
 pub const Encoder = struct {
-    own: encoding.Encoder,
+    instance: union(enum) { own: encoding.Encoder, v3: boundary.Encoder },
 
     pub fn init(gpa: Allocator) !Encoder {
-        return .{ .own = try .init(gpa) };
+        if (v3.linked and v3.usable()) return .{ .instance = .{ .v3 = try .init() } };
+        return .{ .instance = .{ .own = try .init(gpa) } };
     }
 
     pub fn deinit(self: *Encoder) void {
-        self.own.deinit();
+        switch (self.instance) {
+            inline else => |*instance| instance.deinit(),
+        }
     }
 
     /// Encodes one block. `indices` says where each spectrum stands in the dump. The result is
     /// valid until the next call.
     pub fn encode(self: *Encoder, spectra: []const RawSpectrum, indices: []const u32, options: EncodeOptions) !EncodedBlock {
         std.debug.assert(spectra.len == indices.len);
-        const bytes = try self.own.encode(spectra, indices, options);
-        std.mem.writeInt(u32, bytes[common.checksum_offset..][0..4], checksum(bytes), .little);
-        return .{ .header = try .read(bytes), .parts = self.own.parts, .bytes = bytes };
+        switch (self.instance) {
+            inline else => |*instance| {
+                const bytes = try instance.encode(spectra, indices, options);
+                std.mem.writeInt(u32, bytes[common.checksum_offset..][0..4], checksum(bytes), .little);
+                return .{ .header = try .read(bytes), .parts = instance.parts, .bytes = bytes };
+            },
+        }
     }
 };
 
@@ -61,27 +71,37 @@ pub const DecodedBlock = struct {
 
 /// Decodes blocks one after another in buffers it keeps. An error leaves it ready for the next.
 pub const Decoder = struct {
-    own: decoding.Decoder,
+    instance: union(enum) { own: decoding.Decoder, v3: boundary.Decoder },
 
     pub fn init(gpa: Allocator) !Decoder {
-        return .{ .own = try .init(gpa) };
+        if (v3.linked and v3.usable()) return .{ .instance = .{ .v3 = try .init() } };
+        return .{ .instance = .{ .own = try .init(gpa) } };
     }
 
     pub fn deinit(self: *Decoder) void {
-        self.own.deinit();
+        switch (self.instance) {
+            inline else => |*instance| instance.deinit(),
+        }
     }
 
     /// Checks and decodes a complete block. The result is valid until the next call.
     pub fn decode(self: *Decoder, bytes: []const u8) !DecodedBlock {
         const header = try check(bytes);
-        const columns = try self.own.decode(header, bytes);
-        return .{ .header = header, .parts = self.own.parts, .columns = columns };
+        switch (self.instance) {
+            inline else => |*instance| {
+                const columns = try instance.decode(header, bytes);
+                return .{ .header = header, .parts = instance.parts, .columns = columns };
+            },
+        }
     }
 
     /// Checks a complete block's header and checksum, and reads its spectra without their peaks.
     /// The result is valid until the next call.
     pub fn decodeSpectra(self: *Decoder, bytes: []const u8) !Columns {
-        return self.own.decodeSpectra(try check(bytes), bytes);
+        const header = try check(bytes);
+        switch (self.instance) {
+            inline else => |*instance| return instance.decodeSpectra(header, bytes),
+        }
     }
 };
 

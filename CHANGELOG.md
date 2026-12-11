@@ -6,18 +6,20 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-Three changes need action:
+Four changes need action:
 
 - **Encode Dump V1 files again.** Their archives have a new layout. `decode` and `inspect` refuse an archive that 0.5.0 or an earlier version wrote (`ArchiveFromEarlierVersion`), and those versions refuse one that this version wrote (`NonzeroReserved`). Archives of mzML documents still decode.
 - **Remove `--mz-rans-min-gain` and `--intensity-rans-min-gain` from `encode` commands.** A command with either option stops with an error.
 - **Read the new names in the output of `inspect --json`.** `spectrum_metadata_bytes` covers what `global_order_bytes`, `scan_id_bytes`, `rt_bytes`, `precursor_bytes`, and `peak_count_bytes` gave. `mz_bytes` and `intensity_bytes` each take the place of a metadata and a payload field.
+- **Build with `-Dx86-64-v3=false` in place of `-Dexact-v3=false`.** The build stops on the old name.
 
 ### Changed
 
 - **Size of Dump V1 archives** (`encode`): lossless archives of centroid spectra are about a tenth smaller or more, and lossy ones a fifth to a third. Archives of profile spectra take about a quarter of the bytes or less, because m/z values are stored as positions on the instrument's calibration curve or in a dictionary of the values that repeat. Files with many small spectra gain more, because a block holds up to 1,024 spectra (before, 128).
 - **Exact values in lossy Dump V1 archives** (`encode --lossy`, `validate --mode=lossy`): a block keeps its m/z values when all of them are f32 values stored as f64, as many instruments write them, and its intensities when all of them are whole numbers. `validate` accepts a value that did not change.
-- **Speed and memory** (`encode`, `decode`): Dump V1 archives take less memory to write and to read, most of all with many spectra. On CPUs without AVX2, exact mzML archives are faster in both directions.
+- **Speed and memory** (`encode`, `decode`): Dump V1 archives take less memory to write and to read, most of all with many spectra, and on x86-64 CPUs with AVX2 they are faster in both directions. On other CPUs, exact mzML archives are faster in both directions.
 - **Block reports** (`inspect --blocks`, `encode --verbose-blocks`): each block is listed with the bytes and the layout of its m/z values and intensities, such as `f64_bits/curve` and `integers/line`.
+- **Build option** (`-Dx86-64-v3`): the copy of the code for CPUs with AVX2 serves Dump V1 archives too, and the option that leaves it out has a name that fits both.
 
 ### Removed
 
