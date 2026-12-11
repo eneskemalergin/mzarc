@@ -32,48 +32,20 @@ pub fn build(b: *std.Build) void {
     const quantize_module = b.createModule(.{
         .root_source_file = b.path("src/quantize.zig"),
     });
-    const bitpack_module = b.createModule(.{
-        .root_source_file = b.path("src/bitpack.zig"),
-    });
     const rans_module = b.createModule(.{
-        .root_source_file = b.path("src/rans.zig"),
+        .root_source_file = b.path("src/rans_simd.zig"),
     });
     const crc32_module = b.dependency("crc32", .{ .target = target, .optimize = optimize }).module("crc32");
-    const block_common_module = b.createModule(.{
-        .root_source_file = b.path("src/block_common.zig"),
-        .imports = &.{
-            .{ .name = "binary_reader", .module = binary_reader_module },
-            .{ .name = "bitpack", .module = bitpack_module },
-            .{ .name = "rans", .module = rans_module },
-            .{ .name = "crc32", .module = crc32_module },
-        },
-    });
-    const block_encode_module = b.createModule(.{
-        .root_source_file = b.path("src/block_encode.zig"),
-        .imports = &.{
-            .{ .name = "block_common", .module = block_common_module },
-            .{ .name = "binary_reader", .module = binary_reader_module },
-            .{ .name = "quantize", .module = quantize_module },
-            .{ .name = "bitpack", .module = bitpack_module },
-        },
-    });
-    const block_decode_module = b.createModule(.{
-        .root_source_file = b.path("src/block_decode.zig"),
-        .imports = &.{
-            .{ .name = "block_common", .module = block_common_module },
-            .{ .name = "binary_reader", .module = binary_reader_module },
-            .{ .name = "quantize", .module = quantize_module },
-            .{ .name = "bitpack", .module = bitpack_module },
-            .{ .name = "rans", .module = rans_module },
-            .{ .name = "crc32", .module = crc32_module },
-        },
-    });
+    // zipir is the release zmz pins, with zmz's kernel options, so both share one instance.
+    const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = @as([]const u8, "dispatch") }).module("zipir");
     const block_module = b.createModule(.{
         .root_source_file = b.path("src/block.zig"),
         .imports = &.{
-            .{ .name = "block_common", .module = block_common_module },
-            .{ .name = "block_encode", .module = block_encode_module },
-            .{ .name = "block_decode", .module = block_decode_module },
+            .{ .name = "binary_reader", .module = binary_reader_module },
+            .{ .name = "quantize", .module = quantize_module },
+            .{ .name = "rans", .module = rans_module },
+            .{ .name = "crc32", .module = crc32_module },
+            .{ .name = "zipir", .module = zipir },
         },
     });
     const codec_module = b.createModule(.{
@@ -88,9 +60,7 @@ pub fn build(b: *std.Build) void {
 
     const zmz = b.dependency("zmz", .{ .target = target, .optimize = optimize }).module("zmz");
     // The exact-mode codec. A baseline x86-64 release also links the codec built for
-    // x86-64-v3, which `exact_dispatch.zig` calls on CPUs that support it. zipir is the release
-    // zmz pins, with zmz's kernel options, so both share one instance.
-    const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = @as([]const u8, "dispatch") }).module("zipir");
+    // x86-64-v3, which `exact_dispatch.zig` calls on CPUs that support it.
     const exact_v3_wanted = b.option(bool, "exact-v3", "Link the x86-64-v3 instance of the exact-mode codec into baseline x86-64 builds (default true)") orelse true;
     const exact_v3 = exact_v3_wanted and target.result.cpu.arch == .x86_64 and
         !std.Target.x86.featureSetHasAll(target.result.cpu.features, .{ .avx2, .bmi2, .fma });
@@ -100,6 +70,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/exact_dispatch.zig"),
         .imports = &.{
             .{ .name = "zipir", .module = zipir },
+            .{ .name = "rans", .module = rans_module },
             .{ .name = "exact_options", .module = exact_options.createModule() },
         },
     });
@@ -111,7 +82,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .single_threaded = true,
             .omit_frame_pointer = false,
-            .imports = &.{.{ .name = "zipir", .module = v3Zipir(b, v3_target, optimize) }},
+            .imports = &.{
+                .{ .name = "zipir", .module = v3Zipir(b, v3_target, optimize) },
+                .{ .name = "rans", .module = rans_module },
+            },
         });
         exact_module.addObject(b.addObject(.{ .name = "mzarc_exact_v3", .root_module = v3_module, .use_llvm = true }));
     }
@@ -153,8 +127,6 @@ pub fn build(b: *std.Build) void {
     const test_roots = [_][]const u8{
         "test/test_binary_reader.zig",
         "test/test_quantize.zig",
-        "test/test_bitpack.zig",
-        "test/test_rans.zig",
         "test/test_block.zig",
         "test/test_codec.zig",
         "test/test_source_document.zig",
@@ -170,8 +142,6 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "binary_reader", .module = binary_reader_module },
                     .{ .name = "quantize", .module = quantize_module },
-                    .{ .name = "bitpack", .module = bitpack_module },
-                    .{ .name = "rans", .module = rans_module },
                     .{ .name = "crc32", .module = crc32_module },
                     .{ .name = "block", .module = block_module },
                     .{ .name = "codec", .module = codec_module },
@@ -182,52 +152,62 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(test_suite).step);
     }
 
-    // The codec's own tests: on the build target, and as an x86-64-v3 LLVM build when this
-    // machine can run one, so the AVX2 paths are checked in every mode.
-    const exact_tests = b.addTest(.{
-        .name = "exact",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/exact_dispatch.zig"),
-            .target = target,
-            .optimize = optimize,
-            .single_threaded = true,
-            .imports = &.{
-                .{ .name = "zipir", .module = zipir },
-                .{ .name = "exact_options", .module = exact_options.createModule() },
-            },
-        }),
-    });
-    if (exact_v3) exact_tests.root_module.addObject(b.addObject(.{
-        .name = "mzarc_exact_v3_test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/exact_v3.zig"),
-            .target = v3Target(b, target),
-            .optimize = optimize,
-            .single_threaded = true,
-            .imports = &.{.{ .name = "zipir", .module = v3Zipir(b, v3Target(b, target), optimize) }},
-        }),
-        .use_llvm = true,
-    }));
-    test_step.dependOn(&b.addRunArtifact(exact_tests).step);
-    if (host.result.cpu.arch == .x86_64 and std.Target.x86.featureSetHasAll(host.result.cpu.features, .{ .avx2, .bmi2, .fma })) {
-        const v3_options = b.addOptions();
-        v3_options.addOption(bool, "v3_object", false);
-        const v3_target = v3Target(b, target);
-        const exact_v3_tests = b.addTest(.{
-            .name = "exact-v3",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/exact_dispatch.zig"),
-                .target = v3_target,
-                .optimize = optimize,
-                .single_threaded = true,
-                .imports = &.{
-                    .{ .name = "zipir", .module = v3Zipir(b, v3_target, optimize) },
-                    .{ .name = "exact_options", .module = v3_options.createModule() },
-                },
-            }),
-            .use_llvm = true,
-        });
-        test_step.dependOn(&b.addRunArtifact(exact_v3_tests).step);
+    // Tests beside the code they need private access to: on the build target, and as an x86-64-v3
+    // LLVM build when this machine can run one, so the AVX2 paths are checked in every mode.
+    const no_v3_options = b.addOptions();
+    no_v3_options.addOption(bool, "v3_object", false);
+    const host_runs_v3 = host.result.cpu.arch == .x86_64 and
+        std.Target.x86.featureSetHasAll(host.result.cpu.features, .{ .avx2, .bmi2, .fma });
+    for ([_]bool{ false, true }) |as_v3| {
+        if (as_v3 and !host_runs_v3) break;
+        const own_target = if (as_v3) v3Target(b, target) else target;
+        const own_zipir = if (as_v3) v3Zipir(b, own_target, optimize) else zipir;
+        const own_crc32 = if (as_v3) b.dependency("crc32", .{ .target = own_target, .optimize = optimize }).module("crc32") else crc32_module;
+        const suites = [_]struct { name: []const u8, root: []const u8, imports: []const std.Build.Module.Import }{
+            .{ .name = "rans", .root = "src/rans_simd.zig", .imports = &.{} },
+            .{ .name = "block", .root = "src/block.zig", .imports = &.{
+                .{ .name = "binary_reader", .module = binary_reader_module },
+                .{ .name = "quantize", .module = quantize_module },
+                .{ .name = "rans", .module = rans_module },
+                .{ .name = "crc32", .module = own_crc32 },
+                .{ .name = "zipir", .module = own_zipir },
+            } },
+            .{ .name = "exact", .root = "src/exact_dispatch.zig", .imports = &.{
+                .{ .name = "zipir", .module = own_zipir },
+                .{ .name = "rans", .module = rans_module },
+                .{ .name = "exact_options", .module = (if (as_v3) no_v3_options else exact_options).createModule() },
+            } },
+        };
+        for (suites) |suite| {
+            const own_tests = b.addTest(.{
+                .name = if (as_v3) b.fmt("{s}-v3", .{suite.name}) else suite.name,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(suite.root),
+                    .target = own_target,
+                    .optimize = optimize,
+                    .single_threaded = true,
+                    .imports = suite.imports,
+                }),
+                .use_llvm = if (as_v3) true else null,
+            });
+            if (!as_v3 and exact_v3 and std.mem.eql(u8, suite.name, "exact")) {
+                own_tests.root_module.addObject(b.addObject(.{
+                    .name = "mzarc_exact_v3_test",
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path("src/exact_v3.zig"),
+                        .target = v3Target(b, target),
+                        .optimize = optimize,
+                        .single_threaded = true,
+                        .imports = &.{
+                            .{ .name = "zipir", .module = v3Zipir(b, v3Target(b, target), optimize) },
+                            .{ .name = "rans", .module = rans_module },
+                        },
+                    }),
+                    .use_llvm = true,
+                }));
+            }
+            test_step.dependOn(&b.addRunArtifact(own_tests).step);
+        }
     }
 
     const fixture_digest_command =

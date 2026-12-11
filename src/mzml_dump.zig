@@ -11,7 +11,7 @@ const codec = @import("codec");
 
 // One record above the format's peak limit cannot be encoded, so its arrays are never read whole.
 // An f64 array of that many values takes 4 MiB; its Base64 text, with line breaks, stays under 8 MiB.
-const MAX_PEAKS = block.MAX_BLOCK_PEAKS;
+const MAX_PEAKS = block.max_block_peaks;
 const MAX_ARRAY_BYTES = MAX_PEAKS * @sizeOf(f64);
 
 pub const Summary = struct {

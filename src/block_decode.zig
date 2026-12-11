@@ -1,667 +1,790 @@
-//! Block decode and byte-breakdown inspection.
-//! Scratch must be an arena: temps are not freed individually. Fail closed on truncation, checksum, and overflow.
+//! Block decoding. Every length, index, and value read from a payload is checked before use.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const binary_reader = @import("binary_reader");
 const quantize = @import("quantize");
-const bitpack = @import("bitpack");
-const rans = @import("rans");
-const common = @import("block_common");
-const crc32 = @import("crc32");
+const common = @import("block_common.zig");
+const curves = @import("block_curve.zig");
+const shifts = @import("block_shift.zig");
+const streams = @import("block_streams.zig");
 
 const Allocator = std.mem.Allocator;
-const MzDomain = common.MzDomain;
+const Reader = streams.Reader;
+const sized = common.sized;
+const unzigzag = common.unzigzag;
 
-fn decodeFlatMzOne(raw: u64, domain: MzDomain, scale_factor: u32) !f64 {
-    if (domain == .lossless_f32 and raw > std.math.maxInt(u32)) return error.InvalidMz;
-    const value: f64 = switch (domain) {
-        .lossless_f32 => @as(f64, @as(f32, @bitCast(@as(u32, @truncate(raw))))),
-        .lossless_f64 => @bitCast(raw),
-        .lossy_fixed => return quantize.dequantizeMzValue(raw, scale_factor),
-    };
-    if (!std.math.isFinite(value) or value < 0.0) return error.InvalidMz;
-    if (value == 0.0 and @as(u64, @bitCast(value)) != 0) return error.InvalidMz;
-    return value;
-}
+/// Decodes blocks one after another in buffers it keeps.
+pub const Decoder = struct {
+    gpa: Allocator,
+    coder: streams.Decoder,
+    /// Where the bytes of the latest block went.
+    parts: common.BlockParts = .{},
 
-fn validateRtBounds(values: []const f32, header: common.BlockHeader) !void {
-    var rt_min = values[0];
-    var rt_max = values[0];
-    for (values) |value| {
-        if (value < rt_min) rt_min = value;
-        if (value > rt_max) rt_max = value;
-    }
-    if (@as(u32, @bitCast(rt_min)) != @as(u32, @bitCast(header.rt_min)) or
-        @as(u32, @bitCast(rt_max)) != @as(u32, @bitCast(header.rt_max)))
-    {
-        return error.RtBoundsMismatch;
-    }
-}
+    indices: [common.max_block_spectra]u32 = undefined,
+    scan_ids: [common.max_block_spectra]u32 = undefined,
+    rt_seconds: [common.max_block_spectra]f32 = undefined,
+    precursor_mz: [common.max_block_spectra]f64 = undefined,
+    peak_counts: [common.max_block_spectra]u32 = undefined,
+    /// The columns, which are read as stored into the place of the result and rebuilt there.
+    mz: std.ArrayList(f64) = .empty,
+    intensity: std.ArrayList(f32) = .empty,
 
-fn copyF32Le(dst: []f32, src: []const u8) void {
-    if (builtin.cpu.arch.endian() == .little) {
-        @memcpy(std.mem.sliceAsBytes(dst), src);
-        return;
-    }
-    for (dst, 0..) |*value, idx| {
-        const start = idx * @sizeOf(f32);
-        value.* = common.readF32Le(src[start .. start + @sizeOf(f32)]);
-    }
-}
+    bytes: std.ArrayList(u8) = .empty,
+    zero_runs: std.ArrayList(u32) = .empty,
+    value_runs: std.ArrayList(u32) = .empty,
+    firsts: std.ArrayList(u32) = .empty,
+    seconds: std.ArrayList(u32) = .empty,
+    levels: std.ArrayList(f32) = .empty,
+    jumps: std.ArrayList(u64) = .empty,
+    rests: std.ArrayList(u8) = .empty,
+    long_rests: std.ArrayList(u64) = .empty,
+    steps: std.ArrayList(u8) = .empty,
+    long_steps: std.ArrayList(u32) = .empty,
+    gaps: std.ArrayList(u32) = .empty,
+    distinct: std.ArrayList(f64) = .empty,
 
-fn countNonEmptySpectra(peak_counts: []const u32) usize {
-    var n: usize = 0;
-    for (peak_counts) |peak_count| {
-        if (peak_count != 0) n += 1;
-    }
-    return n;
-}
+    // The part of a spectrum that is being rebuilt from places.
+    places: [window + slack]u32 = undefined,
+    amounts: [window + slack]u64 = undefined,
+    /// The integer before the part, then the part's own.
+    values: [1 + window + slack]u64 = undefined,
+    patches: [window]Patch = undefined,
 
-fn countDeltas(peak_counts: []const u32) !usize {
-    var n: usize = 0;
-    for (peak_counts) |peak_count| {
-        if (peak_count == 0) continue;
-        n = try std.math.add(usize, n, peak_count - 1);
-    }
-    return n;
-}
+    const window = 1024;
+    const slack = common.slack;
 
-fn countDeltaGroups(peak_counts: []const u32) usize {
-    var n: usize = 0;
-    for (peak_counts) |peak_count| {
-        if (peak_count >= 2) n += 1;
-    }
-    return n;
-}
-
-/// Reads a scan-id or retention-time column as u32 values; retention times are their f32 bits.
-fn readU32Column(scratch: Allocator, payload: []const u8, offset: *usize, out: []u32, delta: bool) !void {
-    const len = try common.u32ColumnLen(payload, offset.*, out.len, delta);
-    const column = payload[offset.*..][0..len];
-    offset.* += len;
-    if (!delta) {
-        for (out, 0..) |*value, idx| value.* = common.readIntLe(u32, column[idx * @sizeOf(u32) ..]);
-        return;
-    }
-    const deltas = try bitpack.unpackForU64(scratch, .{
-        .base = common.readIntLe(u64, column[1..9]),
-        .bit_width = column[0],
-        .count = out.len,
-        .payload = column[common.column_header_len..],
-    });
-    var running: u32 = 0;
-    for (out, deltas) |*value, step| {
-        if (step > std.math.maxInt(u32)) return error.Overflow;
-        running = std.math.add(u32, running, @intCast(step)) catch return error.Overflow;
-        value.* = running;
-    }
-}
-
-/// The FOR bytes an m/z section stores, rANS-decoded when the block says so.
-fn mzForBytes(scratch: Allocator, stored: []const u8, expected_len: usize, flags: u8) ![]const u8 {
-    if ((flags & common.flag_rans_mz) == 0) {
-        if (stored.len != expected_len) return error.InvalidMzPayload;
-        return stored;
-    }
-    if (expected_len == 0) return error.InvalidMzPayload;
-    if (stored.len > try rans.maxEncodedLen(expected_len)) return error.BlockResourceLimit;
-    const decoded = try scratch.alloc(u8, expected_len);
-    try rans.decodeInto(stored, decoded);
-    return decoded;
-}
-
-/// The FOR bytes an intensity section stores, rANS-decoded when the block says so.
-fn intensityForBytes(scratch: Allocator, stored: []const u8, expected_len: usize, flags: u8) ![]const u8 {
-    if ((flags & common.flag_rans_intensity) != 0) {
-        if (stored.len > try rans.maxEncodedLen(expected_len)) return error.BlockResourceLimit;
-        return rans.decodeAlloc(scratch, stored, expected_len);
-    }
-    if (stored.len < expected_len) return error.UnexpectedEndOfStream;
-    if (stored.len != expected_len) return error.InvalidIntensityPayload;
-    return stored;
-}
-
-fn decodeExactF64Groups(
-    spectra: []binary_reader.RawSpectrum,
-    peak_counts: []const u32,
-    body: []const u8,
-    header_and_firsts: usize,
-    base: u64,
-    bit_width: u8,
-    flags: u8,
-    scratch: Allocator,
-) !void {
-    if (base != 0 or bit_width != 0) return error.InvalidMzPayload;
-    if (body.len - header_and_firsts < @sizeOf(u32)) return error.UnexpectedEndOfStream;
-    const group_count = common.readIntLe(u32, body[header_and_firsts..][0..@sizeOf(u32)]);
-    if (group_count != countDeltaGroups(peak_counts)) return error.InvalidMzPayload;
-    const group_metadata_bytes = try std.math.mul(
-        usize,
-        group_count,
-        @sizeOf(u8) + @sizeOf(u64),
-    );
-    const group_metadata_offset = try std.math.add(usize, header_and_firsts, @sizeOf(u32));
-    const payload_offset = try std.math.add(usize, group_metadata_offset, group_metadata_bytes);
-    if (body.len < payload_offset) return error.UnexpectedEndOfStream;
-
-    var expected_for_len: usize = 0;
-    var group_cursor: usize = 0;
-    for (peak_counts) |peak_count| {
-        if (peak_count < 2) continue;
-        const metadata_offset = group_metadata_offset +
-            group_cursor * (@sizeOf(u8) + @sizeOf(u64));
-        const width = body[metadata_offset];
-        if (width > 64) return error.InvalidBitWidth;
-        expected_for_len = try std.math.add(
-            usize,
-            expected_for_len,
-            try common.packedByteLen(width, peak_count - 1),
-        );
-        group_cursor += 1;
-    }
-    std.debug.assert(group_cursor == group_count);
-
-    const for_bytes = try mzForBytes(scratch, body[payload_offset..], expected_for_len, flags);
-
-    var first_cursor: usize = 0;
-    group_cursor = 0;
-    var packed_cursor: usize = 0;
-    for (spectra, peak_counts) |spectrum, peak_count| {
-        if (peak_count == 0) continue;
-        const first_offset = 5 + first_cursor * @sizeOf(u64);
-        var previous = common.readIntLe(u64, body[first_offset..][0..@sizeOf(u64)]);
-        spectrum.mz[0] = try decodeFlatMzOne(previous, .lossless_f64, 0);
-        first_cursor += 1;
-        if (peak_count == 1) continue;
-
-        const metadata_offset = group_metadata_offset +
-            group_cursor * (@sizeOf(u8) + @sizeOf(u64));
-        const width = body[metadata_offset];
-        const group_base = common.readIntLe(
-            u64,
-            body[metadata_offset + 1 ..][0..@sizeOf(u64)],
-        );
-        const group_len = try common.packedByteLen(width, peak_count - 1);
-        try bitpack.validatePayload(
-            for_bytes[packed_cursor .. packed_cursor + group_len],
-            width,
-            peak_count - 1,
-        );
-        var bit_offset = packed_cursor * 8;
-        var peak_index: usize = 1;
-        while (peak_index < peak_count) : (peak_index += 1) {
-            const delta = try bitpack.unpackNextForValue(
-                for_bytes,
-                width,
-                &bit_offset,
-                group_base,
-            );
-            previous = try std.math.add(u64, previous, delta);
-            spectrum.mz[peak_index] = try decodeFlatMzOne(previous, .lossless_f64, 0);
-        }
-        packed_cursor += group_len;
-        group_cursor += 1;
-    }
-    if (first_cursor != countNonEmptySpectra(peak_counts) or
-        group_cursor != group_count or packed_cursor != for_bytes.len)
-    {
-        return error.InvalidMzPayload;
-    }
-}
-
-fn decodeMzFirstPeakSplit(
-    spectra: []binary_reader.RawSpectrum,
-    peak_counts: []const u32,
-    body: []const u8,
-    bit_width: u8,
-    base: u64,
-    domain: MzDomain,
-    scale_factor: u32,
-    flags: u8,
-    scratch: Allocator,
-) !void {
-    if (bit_width > 64) return error.InvalidBitWidth;
-    if (body.len < 5) return error.UnexpectedEndOfStream;
-
-    const first_count = common.readIntLe(u32, body[0..4]);
-    const first_size = body[4];
-    if (first_size != 4 and first_size != 8) return error.InvalidFirstSize;
-    if (domain == .lossless_f32 and first_size != 4) return error.InvalidFirstSize;
-    if (domain != .lossless_f32 and first_size != 8) return error.InvalidFirstSize;
-    if (first_count != countNonEmptySpectra(peak_counts)) return error.InvalidFirstCount;
-
-    const first_bytes = try std.math.mul(usize, first_count, first_size);
-    const header_and_firsts = try std.math.add(usize, 5, first_bytes);
-    if (body.len < header_and_firsts) return error.UnexpectedEndOfStream;
-
-    if (domain == .lossless_f64) {
-        return decodeExactF64Groups(
-            spectra,
-            peak_counts,
-            body,
-            header_and_firsts,
-            base,
-            bit_width,
-            flags,
-            scratch,
-        );
+    pub fn init(gpa: Allocator) !Decoder {
+        return .{ .gpa = gpa, .coder = try .init(gpa) };
     }
 
-    const delta_count = try countDeltas(peak_counts);
-    const delta_payload = body[header_and_firsts..];
-
-    if (delta_count == 0) {
-        if ((flags & common.flag_rans_mz) != 0) return error.InvalidMzPayload;
-        if (bit_width != 0) return error.InvalidMzPayload;
-        if (base != 0) return error.InvalidMzPayload;
-        if (delta_payload.len != 0) return error.TrailingBlockPayload;
-    }
-
-    const expected_for_len = try common.packedByteLen(bit_width, delta_count);
-    const for_bytes = try mzForBytes(scratch, delta_payload, expected_for_len, flags);
-    try bitpack.validatePayload(for_bytes, bit_width, delta_count);
-
-    var bit_offset: usize = 0;
-    var first_cursor: usize = 0;
-    for (spectra, peak_counts) |spectrum, peak_count| {
-        if (peak_count == 0) continue;
-
-        const first_off = try std.math.add(usize, 5, try std.math.mul(usize, first_cursor, first_size));
-        const first_raw: u64 = if (first_size == 4)
-            common.readIntLe(u32, body[first_off .. first_off + 4])
-        else
-            common.readIntLe(u64, body[first_off .. first_off + 8]);
-        first_cursor += 1;
-
-        spectrum.mz[0] = try decodeFlatMzOne(first_raw, domain, scale_factor);
-        var previous = first_raw;
-
-        var i: usize = 1;
-        while (i < peak_count) : (i += 1) {
-            const delta = try bitpack.unpackNextForValue(for_bytes, bit_width, &bit_offset, base);
-            const sum = @addWithOverflow(previous, delta);
-            if (sum[1] != 0) return error.Overflow;
-            spectrum.mz[i] = try decodeFlatMzOne(sum[0], domain, scale_factor);
-            previous = sum[0];
+    pub fn deinit(self: *Decoder) void {
+        self.coder.deinit();
+        inline for (.{ "mz", "intensity", "bytes", "zero_runs", "value_runs", "firsts", "seconds", "levels", "jumps", "rests", "long_rests", "steps", "long_steps", "gaps", "distinct" }) |name| {
+            @field(self, name).deinit(self.gpa);
         }
     }
-}
 
-/// Checks the bytes of a parsed block against the checksum in its header.
-fn checkBlockChecksum(block_bytes: []const u8, block: common.ParsedBlock) !void {
-    if (common.blockChecksum(block_bytes) == block.header.checksum) return;
-    // Releases up to 0.5.0 left the header out of the checksum. Such a block may be intact, but
-    // damage to its header would go unnoticed.
-    if (crc32.hash(block.payload) == block.header.checksum) return error.ArchiveFromEarlierVersion;
-    return error.ChecksumMismatch;
-}
-
-pub fn verifyBlockChecksum(block_bytes: []const u8) !void {
-    try checkBlockChecksum(block_bytes, try common.parseBlock(block_bytes));
-}
-
-pub fn decodeBlock(allocator: Allocator, block_bytes: []const u8) ![]binary_reader.RawSpectrum {
-    var scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer scratch_arena.deinit();
-    return decodeBlockWithScratch(allocator, scratch_arena.allocator(), block_bytes);
-}
-
-/// `scratch` must be an arena. Temps are not freed individually; reset or deinit the arena.
-pub fn decodeBlockWithScratch(allocator: Allocator, scratch: Allocator, block_bytes: []const u8) ![]binary_reader.RawSpectrum {
-    const block = try common.parseBlock(block_bytes);
-    const header = block.header;
-    const payload = block.payload;
-    try checkBlockChecksum(block_bytes, block);
-
-    const tmp = scratch;
-    const spectrum_count = header.spectrum_count;
-    const total_peaks: usize = header.total_peaks;
-    var offset: usize = 0;
-
-    const scan_ids = try allocator.alloc(u32, spectrum_count);
-    defer allocator.free(scan_ids);
-    try readU32Column(tmp, payload, &offset, scan_ids, (header.flags & common.flag_delta_scan_id) != 0);
-
-    const rt_bits = try allocator.alloc(u32, spectrum_count);
-    defer allocator.free(rt_bits);
-    try readU32Column(tmp, payload, &offset, rt_bits, (header.flags & common.flag_delta_rt) != 0);
-    const rt_values: []const f32 = @ptrCast(rt_bits);
-    try validateRtBounds(rt_values, header);
-
-    const precursor_values = try allocator.alloc(f64, spectrum_count);
-    defer allocator.free(precursor_values);
-    for (precursor_values) |*value| {
-        if (payload.len - offset < 8) return error.UnexpectedEndOfStream;
-        value.* = common.readF64Le(payload[offset .. offset + 8]);
-        offset += 8;
+    /// Decodes a complete block with a checked header. The result is valid until the next call.
+    pub fn decode(self: *Decoder, header: common.BlockHeader, block: []const u8) !common.Columns {
+        var reader: Reader = .{ .bytes = block[common.header_len..] };
+        try self.readSpectra(&reader, header);
+        const intensity_at = reader.at;
+        _ = try sized(f64, &self.mz, self.gpa, header.total_peaks);
+        _ = try sized(f32, &self.intensity, self.gpa, header.total_peaks);
+        if (header.total_peaks != 0) try self.decodeIntensities(&reader, header);
+        const mz_at = reader.at;
+        if (header.total_peaks != 0) try self.decodeMz(&reader, header);
+        if (reader.at != reader.bytes.len) return error.TrailingBlockPayload;
+        self.parts = .{ .spectra = intensity_at, .intensity = mz_at - intensity_at, .mz = reader.at - mz_at };
+        return self.columns(header, self.mz.items, self.intensity.items);
     }
 
-    const peak_counts = try allocator.alloc(u32, spectrum_count);
-    defer allocator.free(peak_counts);
-    var computed_total_peaks: usize = 0;
-    for (peak_counts) |*value| {
-        if (payload.len - offset < 4) return error.UnexpectedEndOfStream;
-        value.* = common.readIntLe(u32, payload[offset .. offset + 4]);
-        offset += 4;
-        computed_total_peaks = try std.math.add(usize, computed_total_peaks, value.*);
+    /// Reads a complete block with a checked header, but none of its peaks.
+    pub fn decodeSpectra(self: *Decoder, header: common.BlockHeader, block: []const u8) !common.Columns {
+        var reader: Reader = .{ .bytes = block[common.header_len..] };
+        try self.readSpectra(&reader, header);
+        return self.columns(header, &.{}, &.{});
     }
-    if (computed_total_peaks != total_peaks) return error.InvalidPeakCount;
 
-    const spectra = try allocator.alloc(binary_reader.RawSpectrum, spectrum_count);
-    var initialized: usize = 0;
-    errdefer {
-        for (spectra[0..initialized]) |spectrum| {
-            allocator.free(spectrum.mz);
-            allocator.free(spectrum.intensity);
-        }
-        allocator.free(spectra);
-    }
-    for (spectra, 0..) |*spectrum, idx| {
-        const peak_count = peak_counts[idx];
-        spectrum.* = blk: {
-            const mz = try allocator.alloc(f64, peak_count);
-            errdefer allocator.free(mz);
-            const intensity = try allocator.alloc(f32, peak_count);
-            errdefer allocator.free(intensity);
-            break :blk .{
-                .scan_id = scan_ids[idx],
-                .rt_seconds = rt_values[idx],
-                .ms_level = header.ms_level,
-                .precursor_mz = precursor_values[idx],
-                .mz = mz,
-                .intensity = intensity,
-            };
+    fn columns(self: *const Decoder, header: common.BlockHeader, mz: []f64, intensity: []f32) common.Columns {
+        const n = header.spectrum_count;
+        return .{
+            .indices = self.indices[0..n],
+            .scan_ids = self.scan_ids[0..n],
+            .rt_seconds = self.rt_seconds[0..n],
+            .precursor_mz = self.precursor_mz[0..n],
+            .peak_counts = self.peak_counts[0..n],
+            .mz = mz,
+            .intensity = intensity,
         };
-        initialized += 1;
     }
 
-    {
-        if (payload.len - offset < 12) return error.UnexpectedEndOfStream;
-        const mz_base = common.readIntLe(u64, payload[offset .. offset + 8]);
-        offset += 8;
-        const mz_payload_len = common.readIntLe(u32, payload[offset .. offset + 4]);
-        offset += 4;
-
-        if (payload.len - offset < mz_payload_len) return error.UnexpectedEndOfStream;
-        try decodeMzFirstPeakSplit(
-            spectra,
-            peak_counts,
-            payload[offset .. offset + mz_payload_len],
-            header.mz_bit_width,
-            mz_base,
-            MzDomain.fromFlags(header.flags),
-            header.mz_scale_factor,
-            header.flags,
-            tmp,
-        );
-        offset += mz_payload_len;
+    fn readSpectra(self: *Decoder, reader: *Reader, header: common.BlockHeader) !void {
+        const n: usize = header.spectrum_count;
+        const bytes = try sized(u8, &self.bytes, self.gpa, 24 * n);
+        try self.coder.read(reader, bytes);
+        var index: u32 = 0;
+        var scan_id: u32 = 0;
+        var rt: u32 = 0;
+        var peaks: u64 = 0;
+        for (0..n) |i| {
+            index +%= gather(u32, bytes[i..], n);
+            scan_id +%= gather(u32, bytes[4 * n + i ..], n);
+            rt +%= gather(u32, bytes[8 * n + i ..], n);
+            self.indices[i] = index;
+            self.scan_ids[i] = scan_id;
+            self.rt_seconds[i] = @bitCast(rt);
+            self.precursor_mz[i] = @bitCast(gather(u64, bytes[12 * n + i ..], n));
+            self.peak_counts[i] = gather(u32, bytes[20 * n + i ..], n);
+            peaks += self.peak_counts[i];
+        }
+        if (peaks != header.total_peaks) return error.InvalidPeakCount;
+        var rt_min = self.rt_seconds[0];
+        var rt_max = rt_min;
+        for (self.rt_seconds[0..n]) |v| {
+            if (v < rt_min) rt_min = v;
+            if (v > rt_max) rt_max = v;
+        }
+        if (@as(u32, @bitCast(rt_min)) != @as(u32, @bitCast(header.rt_min)) or
+            @as(u32, @bitCast(rt_max)) != @as(u32, @bitCast(header.rt_max))) return error.RtBoundsMismatch;
     }
 
-    const intensity_raw_bytes = try std.math.mul(usize, total_peaks, @sizeOf(f32));
-    const rans_intensity = (header.flags & common.flag_rans_intensity) != 0;
+    fn runs(self: *const Decoder) common.Runs {
+        return .{ .zeros = self.zero_runs.items, .values = self.value_runs.items };
+    }
 
-    if ((header.flags & common.flag_lossless_intensity_raw) != 0) {
-        var stored_len = intensity_raw_bytes;
-        if (rans_intensity) {
-            if (payload.len - offset < 4) return error.UnexpectedEndOfStream;
-            stored_len = common.readIntLe(u32, payload[offset .. offset + 4]);
-            offset += 4;
-            if (stored_len > try rans.maxEncodedLen(intensity_raw_bytes)) return error.BlockResourceLimit;
-        }
-        if (payload.len - offset < stored_len) return error.UnexpectedEndOfStream;
-        const stored = payload[offset .. offset + stored_len];
-        const raw = if (rans_intensity) try rans.decodeAlloc(tmp, stored, intensity_raw_bytes) else stored;
-        var intensity_offset: usize = 0;
-        for (spectra) |spectrum| {
-            const next = intensity_offset + spectrum.intensity.len * @sizeOf(f32);
-            copyF32Le(spectrum.intensity, raw[intensity_offset..next]);
-            intensity_offset = next;
-        }
-        offset += stored_len;
-    } else if ((header.flags & common.flag_split_exponent) != 0) {
-        if (payload.len - offset < 13) return error.UnexpectedEndOfStream;
-        const exp_bit_width = payload[offset];
-        offset += 1;
-        const exp_base = common.readIntLe(u64, payload[offset .. offset + 8]);
-        offset += 8;
-        const exp_payload_len = common.readIntLe(u32, payload[offset .. offset + 4]);
-        offset += 4;
-        if (payload.len - offset < exp_payload_len) return error.UnexpectedEndOfStream;
+    // --- Intensities ---
 
-        if (exp_bit_width != header.intensity_bit_width or exp_bit_width > 8) {
-            return error.InvalidBitWidth;
-        }
-        if (exp_base > std.math.maxInt(u8)) return error.IntensityOverflow;
-        const expected_exp_len = try common.packedByteLen(exp_bit_width, total_peaks);
-        const exp_payload_bytes = try intensityForBytes(tmp, payload[offset .. offset + exp_payload_len], expected_exp_len, header.flags);
-
-        const exp_unpacked = try bitpack.unpackForU64(tmp, .{
-            .base = exp_base,
-            .bit_width = exp_bit_width,
-            .count = total_peaks,
-            .payload = exp_payload_bytes,
-        });
-        offset += exp_payload_len;
-        const mantissa_len = try std.math.mul(usize, total_peaks, 3);
-        if (payload.len - offset < mantissa_len) return error.UnexpectedEndOfStream;
-        var intensity_index: usize = 0;
-        for (spectra) |spectrum| {
-            for (spectrum.intensity) |*value| {
-                const b0 = payload[offset + intensity_index * 3];
-                const b1 = payload[offset + intensity_index * 3 + 1];
-                const b2 = payload[offset + intensity_index * 3 + 2];
-                if (exp_unpacked[intensity_index] > std.math.maxInt(u8)) {
-                    return error.IntensityOverflow;
-                }
-                const exp_byte: u8 = @intCast(exp_unpacked[intensity_index]);
-                const bits: u32 = (@as(u32, exp_byte) << 24) |
-                    (@as(u32, b2) << 16) | (@as(u32, b1) << 8) | b0;
-                value.* = @bitCast(bits);
-                intensity_index += 1;
+    fn decodeIntensities(self: *Decoder, reader: *Reader, header: common.BlockHeader) !void {
+        const gpa = self.gpa;
+        for ([_]*std.ArrayList(u32){ &self.zero_runs, &self.value_runs }) |list| {
+            const len = try reader.int(u32);
+            // No run takes more bytes than it has peaks, but for one empty run a spectrum.
+            if (len > header.total_peaks + header.spectrum_count) return error.InvalidIntensityPayload;
+            const bytes = try sized(u8, &self.bytes, gpa, len);
+            try self.coder.read(reader, bytes);
+            const lengths = try sized(u32, list, gpa, len);
+            var varints: Reader = .{ .bytes = bytes };
+            var n: usize = 0;
+            while (varints.at < len) : (n += 1) {
+                const byte = bytes[varints.at];
+                if (byte < 0x80) {
+                    lengths[n] = byte;
+                    varints.at += 1;
+                } else lengths[n] = try readVarint(&varints);
             }
+            list.items.len = n;
         }
-        offset += mantissa_len;
-    } else {
-        if (payload.len - offset < 6) return error.UnexpectedEndOfStream;
-        const intensity_base = common.readIntLe(u16, payload[offset .. offset + 2]);
-        if (total_peaks == 0 and intensity_base != 0) return error.InvalidIntensityPayload;
-        offset += 2;
-        const intensity_payload_len = common.readIntLe(u32, payload[offset .. offset + 4]);
-        offset += 4;
-        if (payload.len - offset < intensity_payload_len) return error.UnexpectedEndOfStream;
+        const counts = try self.checkRuns(header);
 
-        const expected_intensity_len = try common.packedByteLen(header.intensity_bit_width, total_peaks);
-        const intensity_payload_bytes = try intensityForBytes(tmp, payload[offset .. offset + intensity_payload_len], expected_intensity_len, header.flags);
+        const total: usize = header.total_peaks;
+        // The stored values go to the end of the result, which is rebuilt from the front and
+        // never passes what is still to be read.
+        const raw: []u32 = @ptrCast(self.intensity.items);
+        var stored = raw[total - counts.values ..];
+        if (header.intensity_transform == .line) {
+            try self.coder.readPlanes(u32, reader, try sized(u32, &self.firsts, gpa, counts.runs));
+            try self.coder.readPlanes(u32, reader, try sized(u32, &self.seconds, gpa, counts.long_runs));
+            stored = stored[counts.runs + counts.long_runs ..];
+        }
+        try self.coder.readPlanes(u32, reader, stored);
 
-        const unpacked = try bitpack.unpackForU64(tmp, .{
-            .base = intensity_base,
-            .bit_width = header.intensity_bit_width,
-            .count = total_peaks,
-            .payload = intensity_payload_bytes,
-        });
-        offset += intensity_payload_len;
-
-        const intensity_log_scale = common.decodeIntensityLogScale(header);
-        // Every peak at one level decodes to the same value, so expm1 runs once per level used.
-        // An all-ones slot is unset: it is a NaN, which dequantization never returns.
-        const unset_level: u32 = 0xFFFF_FFFF;
-        const levels = try tmp.alloc(u32, @as(usize, header.intensity_quant) + 1);
-        @memset(levels, unset_level);
-        var intensity_index: usize = 0;
-        for (spectra) |spectrum| {
-            for (spectrum.intensity) |*intensity| {
-                const value = unpacked[intensity_index];
-                if (value > header.intensity_quant) return error.IntensityOverflow;
-                const slot = &levels[@intCast(value)];
-                if (slot.* == unset_level) {
-                    slot.* = @bitCast(try quantize.dequantizeIntensityValueScaled(@intCast(value), header.intensity_quant, intensity_log_scale));
-                }
-                intensity.* = @bitCast(slot.*);
-                intensity_index += 1;
-            }
+        if (header.intensity_values == .levels) {
+            if (header.intensity_log_max == 0 and counts.values != 0) return error.InvalidIntensityPayload;
+            // A level decodes to the same value all through a block, so each is computed once.
+            common.fill(f32, try sized(f32, &self.levels, gpa, @as(usize, header.intensity_quant) + 1), 0);
+        }
+        switch (header.intensity_values) {
+            inline else => |values| switch (header.intensity_transform) {
+                inline else => |transform| try self.rebuildIntensities(values, transform, header, stored),
+            },
         }
     }
 
-    if (offset != payload.len) return error.TrailingBlockPayload;
-
-    return spectra;
-}
-
-/// Checks a stored section length against its FOR length: a rANS stream must hold at least its
-/// header and stay within `rans.maxEncodedLen`; a plain section must match exactly.
-fn checkStoredLen(section: enum { mz, intensity }, stored_len: usize, expected_len: usize, rans_coded: bool) !void {
-    if (rans_coded) {
-        if (expected_len == 0) return if (section == .mz) error.InvalidMzPayload else error.InvalidBlockFlags;
-        if (stored_len < rans.encoded_header_bytes) return error.UnexpectedEndOfStream;
-        if (stored_len > try rans.maxEncodedLen(expected_len)) return error.BlockResourceLimit;
-    } else {
-        if (stored_len < expected_len) return error.UnexpectedEndOfStream;
-        if (stored_len != expected_len) return if (section == .mz) error.InvalidMzPayload else error.InvalidIntensityPayload;
-    }
-}
-
-pub fn inspectBlockByteBreakdown(block_bytes: []const u8) !common.BlockByteBreakdown {
-    const block = try common.parseBlock(block_bytes);
-    const header = block.header;
-    const payload = block.payload;
-    const spectrum_count: usize = header.spectrum_count;
-    const total_peaks: usize = header.total_peaks;
-    const rans_intensity = (header.flags & common.flag_rans_intensity) != 0;
-
-    var offset: usize = 0;
-    const scan_id_bytes = try common.u32ColumnLen(payload, offset, spectrum_count, (header.flags & common.flag_delta_scan_id) != 0);
-    offset += scan_id_bytes;
-    const rt_bytes = try common.u32ColumnLen(payload, offset, spectrum_count, (header.flags & common.flag_delta_rt) != 0);
-    offset += rt_bytes;
-
-    const precursor_bytes = spectrum_count * @sizeOf(f64);
-    const peak_count_bytes = spectrum_count * @sizeOf(u32);
-    if (payload.len - offset < precursor_bytes + peak_count_bytes) return error.UnexpectedEndOfStream;
-
-    var peak_count_storage: [common.MAX_BLOCK_SPECTRA]u32 = undefined;
-    const peak_counts = peak_count_storage[0..spectrum_count];
-    var computed_total_peaks: usize = 0;
-    for (0..spectrum_count) |idx| {
-        const start = offset + precursor_bytes + (idx * @sizeOf(u32));
-        const peak_count = common.readIntLe(u32, payload[start .. start + @sizeOf(u32)]);
-        peak_counts[idx] = peak_count;
-        computed_total_peaks = try std.math.add(usize, computed_total_peaks, peak_count);
-    }
-    if (computed_total_peaks != total_peaks) return error.InvalidPeakCount;
-    offset += precursor_bytes + peak_count_bytes;
-
-    const mz_metadata_bytes = @sizeOf(u64) + @sizeOf(u32);
-    if (payload.len - offset < mz_metadata_bytes) return error.UnexpectedEndOfStream;
-    const mz_base = common.readIntLe(u64, payload[offset .. offset + @sizeOf(u64)]);
-    offset += @sizeOf(u64);
-    const mz_payload_bytes = common.readIntLe(u32, payload[offset .. offset + @sizeOf(u32)]);
-    offset += @sizeOf(u32);
-    if (payload.len - offset < mz_payload_bytes) return error.UnexpectedEndOfStream;
-    const mz_body = payload[offset .. offset + mz_payload_bytes];
-    if (mz_body.len < 5) return error.UnexpectedEndOfStream;
-    const first_count = common.readIntLe(u32, mz_body[0..4]);
-    const first_size = mz_body[4];
-    const exact_f32 = (header.flags & common.flag_lossless_mz_f32) != 0;
-    if (first_size != (if (exact_f32) @as(u8, 4) else @as(u8, 8))) {
-        return error.InvalidFirstSize;
-    }
-    if (first_count != countNonEmptySpectra(peak_counts)) return error.InvalidFirstCount;
-    const first_bytes = try std.math.mul(usize, first_count, first_size);
-    var mz_stored_offset = try std.math.add(usize, 5, first_bytes);
-    if (mz_body.len < mz_stored_offset) return error.UnexpectedEndOfStream;
-
-    var expected_mz_for_len: usize = 0;
-    if ((header.flags & common.flag_lossless_mz_f64) != 0) {
-        if (mz_base != 0 or header.mz_bit_width != 0) return error.InvalidMzPayload;
-        if (mz_body.len - mz_stored_offset < @sizeOf(u32)) return error.UnexpectedEndOfStream;
-        const group_count = common.readIntLe(u32, mz_body[mz_stored_offset..][0..4]);
-        if (group_count != countDeltaGroups(peak_counts)) return error.InvalidMzPayload;
-        mz_stored_offset += @sizeOf(u32);
-        const group_metadata_len = try std.math.mul(usize, group_count, 9);
-        if (mz_body.len - mz_stored_offset < group_metadata_len) return error.UnexpectedEndOfStream;
-        var group_index: usize = 0;
-        for (peak_counts) |peak_count| {
-            if (peak_count < 2) continue;
-            const width = mz_body[mz_stored_offset + group_index * 9];
-            if (width > 64) return error.InvalidBitWidth;
-            expected_mz_for_len = try std.math.add(
-                usize,
-                expected_mz_for_len,
-                try common.packedByteLen(width, peak_count - 1),
-            );
-            group_index += 1;
-        }
-        mz_stored_offset += group_metadata_len;
-    } else {
-        const delta_count = try countDeltas(peak_counts);
-        expected_mz_for_len = try common.packedByteLen(header.mz_bit_width, delta_count);
-        if (delta_count == 0 and (mz_base != 0 or header.mz_bit_width != 0)) {
-            return error.InvalidMzPayload;
-        }
-    }
-    try checkStoredLen(.mz, mz_body.len - mz_stored_offset, expected_mz_for_len, (header.flags & common.flag_rans_mz) != 0);
-    offset += mz_payload_bytes;
-
-    var intensity_metadata_bytes: usize = 0;
-    var intensity_payload_bytes: usize = 0;
-    if ((header.flags & common.flag_lossless_intensity_raw) != 0) {
-        const raw_bytes = try std.math.mul(usize, total_peaks, @sizeOf(f32));
-        intensity_payload_bytes = raw_bytes;
-        if (rans_intensity) {
-            intensity_metadata_bytes = @sizeOf(u32);
-            if (payload.len - offset < intensity_metadata_bytes) return error.UnexpectedEndOfStream;
-            intensity_payload_bytes = common.readIntLe(u32, payload[offset .. offset + @sizeOf(u32)]);
-            offset += @sizeOf(u32);
-            try checkStoredLen(.intensity, intensity_payload_bytes, raw_bytes, true);
-        }
-        if (payload.len - offset < intensity_payload_bytes) return error.UnexpectedEndOfStream;
-        offset += intensity_payload_bytes;
-    } else if ((header.flags & common.flag_split_exponent) != 0) {
-        if (payload.len - offset < 13) return error.UnexpectedEndOfStream;
-        const width = payload[offset];
-        if (width != header.intensity_bit_width or width > 8) return error.InvalidBitWidth;
-        offset += 1;
-        const base = common.readIntLe(u64, payload[offset .. offset + 8]);
-        if (base > std.math.maxInt(u8)) return error.IntensityOverflow;
-        offset += 8;
-        const exp_packed_len = common.readIntLe(u32, payload[offset .. offset + 4]);
-        offset += 4;
-        const expected_len = try common.packedByteLen(width, total_peaks);
-        try checkStoredLen(.intensity, exp_packed_len, expected_len, rans_intensity);
-        if (payload.len - offset < exp_packed_len) return error.UnexpectedEndOfStream;
-        offset += exp_packed_len;
-        const mantissa_len = try std.math.mul(usize, total_peaks, 3);
-        if (payload.len - offset < mantissa_len) return error.UnexpectedEndOfStream;
-        offset += mantissa_len;
-        intensity_metadata_bytes = 1 + 8 + 4;
-        intensity_payload_bytes = exp_packed_len + mantissa_len;
-    } else {
-        intensity_metadata_bytes = @sizeOf(u16) + @sizeOf(u32);
-        if (payload.len - offset < intensity_metadata_bytes) return error.UnexpectedEndOfStream;
-        const base = common.readIntLe(u16, payload[offset .. offset + @sizeOf(u16)]);
-        if (base > header.intensity_quant) return error.IntensityOverflow;
-        offset += @sizeOf(u16);
-        intensity_payload_bytes = common.readIntLe(u32, payload[offset .. offset + @sizeOf(u32)]);
-        offset += @sizeOf(u32);
-        const expected_len = try common.packedByteLen(header.intensity_bit_width, total_peaks);
-        try checkStoredLen(.intensity, intensity_payload_bytes, expected_len, rans_intensity);
-        if (payload.len - offset < intensity_payload_bytes) return error.UnexpectedEndOfStream;
-        offset += intensity_payload_bytes;
-    }
-
-    if (offset != payload.len) return error.TrailingBlockPayload;
-
-    return .{
-        .header_bytes = common.header_len,
-        .scan_id_bytes = scan_id_bytes,
-        .rt_bytes = rt_bytes,
-        .precursor_bytes = precursor_bytes,
-        .peak_count_bytes = peak_count_bytes,
-        .mz_metadata_bytes = mz_metadata_bytes,
-        .mz_payload_bytes = mz_payload_bytes,
-        .intensity_metadata_bytes = intensity_metadata_bytes,
-        .intensity_payload_bytes = intensity_payload_bytes,
-        .total_bytes = common.header_len + payload.len,
+    const RunCounts = struct {
+        /// Values other than zero.
+        values: usize = 0,
+        /// Runs of at least one value and of at least two.
+        runs: usize = 0,
+        long_runs: usize = 0,
     };
+
+    /// Checks that the runs cover each spectrum, and counts what they hold.
+    fn checkRuns(self: *const Decoder, header: common.BlockHeader) !RunCounts {
+        const zeros = self.zero_runs.items;
+        const values = self.value_runs.items;
+        const peak_counts = self.peak_counts[0..header.spectrum_count];
+        var counts: RunCounts = .{};
+        if (zeros.len != values.len) return error.InvalidIntensityPayload;
+        if (zeros.len == 0) {
+            counts.values = header.total_peaks;
+            for (peak_counts) |n| {
+                counts.runs += @intFromBool(n >= 1);
+                counts.long_runs += @intFromBool(n >= 2);
+            }
+            return counts;
+        }
+        var at: usize = 0;
+        for (peak_counts) |n| {
+            var left = n;
+            while (left != 0) {
+                if (at == zeros.len) return error.InvalidIntensityPayload;
+                const z = zeros[at];
+                const v = values[at];
+                at += 1;
+                if (z > left or v > left - z) return error.InvalidIntensityPayload;
+                // Only a spectrum's first run of zeros and last run of values may be empty.
+                if ((z == 0 and left != n) or (v == 0 and left != z)) return error.InvalidIntensityPayload;
+                left -= z + v;
+                counts.values += v;
+                counts.runs += @intFromBool(v >= 1);
+                counts.long_runs += @intFromBool(v >= 2);
+            }
+        }
+        if (at != zeros.len) return error.InvalidIntensityPayload;
+        return counts;
+    }
+
+    fn rebuildIntensities(self: *Decoder, comptime values: common.IntensityValues, comptime transform: common.IntensityTransform, header: common.BlockHeader, stored: []const u32) !void {
+        const out = self.intensity.items;
+        var iterator = self.runs().iterator();
+        var at: usize = 0;
+        var from: usize = 0;
+        var run_at: usize = 0;
+        var long_run_at: usize = 0;
+        var valid = true;
+        for (self.peak_counts[0..header.spectrum_count]) |n| {
+            var left: usize = n;
+            var before: u32 = 0;
+            while (left != 0) {
+                const pair = iterator.next(left);
+                left -= pair.len();
+                common.fill(f32, out[at..][0..pair.zeros], 0);
+                at += pair.zeros;
+                var run = out[at..][0..pair.values];
+                at += pair.values;
+                switch (transform) {
+                    .none => for (run, stored[from..][0..run.len]) |*v, s| {
+                        v.* = self.intensityOf(values, header, s, &valid);
+                    },
+                    .differences => for (run, stored[from..][0..run.len]) |*v, s| {
+                        before +%= unzigzag(u32, s);
+                        v.* = self.intensityOf(values, header, before, &valid);
+                    },
+                    .line => {
+                        if (run.len == 0) continue;
+                        before = self.firsts.items[run_at];
+                        run_at += 1;
+                        run[0] = self.intensityOf(values, header, before, &valid);
+                        if (run.len == 1) continue;
+                        var slope = unzigzag(u32, self.seconds.items[long_run_at]);
+                        long_run_at += 1;
+                        before +%= slope;
+                        run[1] = self.intensityOf(values, header, before, &valid);
+                        run = run[2..];
+                        for (run, stored[from..][0..run.len]) |*v, s| {
+                            slope +%= unzigzag(u32, s);
+                            before +%= slope;
+                            v.* = self.intensityOf(values, header, before, &valid);
+                        }
+                    },
+                }
+                from += run.len;
+            }
+        }
+        if (!valid) return error.InvalidIntensityPayload;
+    }
+
+    /// The intensity stored as `v`, which is not valid when it is zero or out of range.
+    inline fn intensityOf(self: *Decoder, comptime values: common.IntensityValues, header: common.BlockHeader, v: u32, valid: *bool) f32 {
+        switch (values) {
+            .f32_bits => {
+                valid.* = valid.* and v != 0;
+                return @bitCast(v);
+            },
+            .integers => {
+                valid.* = valid.* and v != 0 and v < 1 << 31;
+                return @floatFromInt(@as(i32, @bitCast(v)));
+            },
+            .levels => {
+                if (v == 0 or v > header.intensity_quant) {
+                    valid.* = false;
+                    return 0;
+                }
+                const known = self.levels.items[v];
+                if (known != 0) return known;
+                const intensity = quantize.dequantizeIntensityValueScaled(@intCast(v), header.intensity_quant, header.intensity_log_max) catch 0;
+                self.levels.items[v] = intensity;
+                return intensity;
+            },
+        }
+    }
+
+    // --- m/z ---
+
+    fn decodeMz(self: *Decoder, reader: *Reader, header: common.BlockHeader) !void {
+        switch (header.mz_values) {
+            inline else => |values| switch (header.mz_transform) {
+                .differences => try self.decodeDifferences(values, reader, header),
+                .dictionary => try self.decodeDictionary(values, reader, header),
+                .curve => switch (values) {
+                    .f32_bits => return error.InvalidBlockLayout,
+                    .f64_bits => try self.decodeCurves(.bits, reader, header),
+                    .codes => try self.decodeCurves(.codes, reader, header),
+                },
+            },
+        }
+    }
+
+    /// The integers a kind of m/z values is stored as, and how far they may go.
+    fn Stored(comptime values: common.MzValues) type {
+        return struct {
+            const T = if (values == .f32_bits) u32 else u64;
+            /// The first integer that is not the bits of a finite value, or not a code.
+            const end: T = switch (values) {
+                .f32_bits => 0x7f80_0000,
+                .f64_bits => 0x7ff0_0000_0000_0000,
+                .codes => shifts.max_code,
+            };
+
+            inline fn mz(v: T, scale: f64) f64 {
+                return switch (values) {
+                    .f32_bits => @as(f32, @bitCast(v)),
+                    .f64_bits => @bitCast(v),
+                    .codes => shifts.toFloat(1, .{v})[0] / scale,
+                };
+            }
+
+            /// Turns a part's integers, which follow the one before the part, into m/z values.
+            /// Returns whether none is less than the one before it.
+            fn finishPart(integers: []const T, out: []f64, scale: f64) bool {
+                const V = @Vector(4, T);
+                var rises: u4 = 0xf;
+                var i: usize = 0;
+                while (i + 4 <= out.len) : (i += 4) {
+                    const v: V = integers[1 + i ..][0..4].*;
+                    rises &= @bitCast(v >= @as(V, integers[i..][0..4].*));
+                    out[i..][0..4].* = switch (values) {
+                        .f32_bits => comptime unreachable,
+                        .f64_bits => @as(@Vector(4, f64), @bitCast(v)),
+                        .codes => shifts.toFloat(4, v) / @as(@Vector(4, f64), @splat(scale)),
+                    };
+                }
+                var ordered = rises == 0xf;
+                while (i < out.len) : (i += 1) {
+                    ordered = ordered and integers[1 + i] >= integers[i];
+                    out[i] = mz(integers[1 + i], scale);
+                }
+                return ordered;
+            }
+        };
+    }
+
+    fn decodeDifferences(self: *Decoder, comptime values: common.MzValues, reader: *Reader, header: common.BlockHeader) !void {
+        const S = Stored(values);
+        const T = S.T;
+        const scale: f64 = @floatFromInt(header.mz_scale_factor);
+        const out = self.mz.items;
+        const peak_counts = self.peak_counts[0..header.spectrum_count];
+        var used: usize = 0;
+        for (peak_counts) |n| used += @intFromBool(n != 0);
+        const jumps = try sized(u64, &self.jumps, self.gpa, used);
+        try self.coder.readPlanes(u64, reader, jumps);
+        // As for the intensities, the stored values go to the end of the result.
+        const raw: []T = @ptrCast(out);
+        const stored = raw[raw.len - (out.len - used) ..];
+        try self.coder.readPlanes(T, reader, stored);
+
+        var start: T = 0;
+        var at: usize = 0;
+        var from: usize = 0;
+        var spectrum: usize = 0;
+        for (peak_counts) |n| {
+            if (n == 0) continue;
+            start +%= unzigzag(T, std.math.cast(T, jumps[spectrum]) orelse return error.InvalidMzPayload);
+            spectrum += 1;
+            var v = start;
+            var ordered = true;
+            out[at] = S.mz(v, scale);
+            for (out[at + 1 ..][0 .. n - 1], stored[from..][0 .. n - 1]) |*mz, difference| {
+                const before = v;
+                v +%= difference;
+                ordered = ordered and v >= before;
+                mz.* = S.mz(v, scale);
+            }
+            if (!ordered or v >= S.end) return error.InvalidMz;
+            at += n;
+            from += n - 1;
+        }
+    }
+
+    fn decodeDictionary(self: *Decoder, comptime values: common.MzValues, reader: *Reader, header: common.BlockHeader) !void {
+        const S = Stored(values);
+        const T = S.T;
+        const scale: f64 = @floatFromInt(header.mz_scale_factor);
+        const size: usize = try reader.int(u32);
+        if (size == 0 or size > header.total_peaks) return error.InvalidMzPayload;
+        var v = std.math.cast(T, try reader.int(u64)) orelse return error.InvalidMzPayload;
+        const distinct = try sized(f64, &self.distinct, self.gpa, size);
+        const raw: []T = @ptrCast(distinct);
+        const stored = raw[raw.len - (size - 1) ..];
+        try self.coder.readPlanes(T, reader, stored);
+        var ordered = true;
+        distinct[0] = S.mz(v, scale);
+        for (distinct[1..], stored) |*mz, difference| {
+            const before = v;
+            v +%= difference;
+            ordered = ordered and v > before;
+            mz.* = S.mz(v, scale);
+        }
+        if (!ordered or v >= S.end) return error.InvalidMz;
+
+        const peak_counts = self.peak_counts[0..header.spectrum_count];
+        var used: usize = 0;
+        for (peak_counts) |n| used += @intFromBool(n != 0);
+        const jumps = try sized(u64, &self.jumps, self.gpa, used);
+        try self.coder.readPlanes(u64, reader, jumps);
+        var steps = try self.readSteps(reader, header, null);
+        var start: u32 = 0;
+        var spectrum: usize = 0;
+        var at: usize = 0;
+        for (peak_counts) |n| {
+            if (n == 0) continue;
+            start +%= unzigzag(u32, std.math.cast(u32, jumps[spectrum]) orelse return error.InvalidMzPayload);
+            spectrum += 1;
+            steps.begin(n, start);
+            var left = self.mz.items[at..][0..n];
+            at += n;
+            while (left.len != 0) {
+                const part = left[0..@min(left.len, window)];
+                left = left[part.len..];
+                // Places never fall, so the last one bounds them all.
+                if (try steps.fill(&self.places, part.len) >= size) return error.InvalidMzPayload;
+                for (part, self.places[0..part.len]) |*mz, place| mz.* = distinct[place];
+            }
+        }
+        try steps.finish();
+    }
+
+    fn decodeCurves(self: *Decoder, comptime kind: shifts.Kind, reader: *Reader, header: common.BlockHeader) !void {
+        const S = Stored(if (kind == .bits) .f64_bits else .codes);
+        const gpa = self.gpa;
+        const scale: f64 = @floatFromInt(header.mz_scale_factor);
+        const peak_counts = self.peak_counts[0..header.spectrum_count];
+        const len = try reader.int(u32);
+        if (len < peak_counts.len or len > 25 * peak_counts.len) return error.InvalidMzPayload;
+        const bytes = try sized(u8, &self.bytes, gpa, len);
+        try self.coder.read(reader, bytes);
+        const axes = bytes[0..peak_counts.len];
+        var parameters: Reader = .{ .bytes = bytes[peak_counts.len..] };
+        for (axes, peak_counts) |axis, n| if (axis > 2 or (axis != 0 and n == 0)) return error.InvalidMzPayload;
+
+        var jumps: usize = 0;
+        var iterator = self.runs().iterator();
+        for (axes, peak_counts) |axis, n| {
+            var left: usize = n;
+            while (left != 0) {
+                left -= iterator.next(left).len();
+                jumps += @intFromBool(axis != 0);
+            }
+        }
+        try self.coder.readPlanes(u64, reader, try sized(u64, &self.jumps, gpa, jumps));
+        const all_rests = try sized(u8, &self.rests, gpa, header.total_peaks + slack);
+        try self.coder.read(reader, all_rests[0..header.total_peaks]);
+        const long = try reader.int(u32);
+        if (long > header.total_peaks) return error.InvalidMzPayload;
+        try self.coder.readPlanes(u64, reader, try sized(u64, &self.long_rests, gpa, long));
+
+        var rests: Rests(kind) = .{ .jumps = self.jumps.items, .long = self.long_rests.items, .iterator = self.runs().iterator() };
+        var steps = try self.readSteps(reader, header, axes);
+        var at: usize = 0;
+        for (peak_counts, axes) |n, axis| {
+            if (n == 0) continue;
+            const out = self.mz.items[at..][0..n];
+            const stored = all_rests[at..][0..n];
+            at += n;
+            var last: u64 = 0;
+            var ordered = true;
+            if (axis == 0) {
+                for (out, stored) |*mz, rest| {
+                    const before = last;
+                    last +%= try rests.whole(rest);
+                    ordered = ordered and last >= before;
+                    mz.* = S.mz(last, scale);
+                }
+                rests.skip(n);
+                if (!ordered or last >= S.end) return error.InvalidMz;
+                continue;
+            }
+            const curve: curves.Curve = .{
+                .axis = @enumFromInt(axis),
+                .a = @bitCast(try parameters.int(u64)),
+                .b = @bitCast(try parameters.int(u64)),
+                .c = @bitCast(try parameters.int(u64)),
+            };
+            steps.begin(n, 0);
+            rests.begin(n);
+            var done: usize = 0;
+            while (done < n) {
+                const part = stored[done..][0..@min(n - done, window)];
+                if (try steps.fill(&self.places, part.len) >= curves.max_bin) return error.InvalidMzPayload;
+                const patches = try rests.fill(part, &self.amounts, &self.patches);
+                self.values[0] = last;
+                switch (curve.axis) {
+                    inline else => |a| self.predictPart(kind, a, curve, scale, part.ptr, part.len),
+                }
+                for (self.patches[0..patches]) |patch| self.values[1 + patch.peak] +%= patch.rest;
+                ordered = S.finishPart(&self.values, out[done..][0..part.len], scale) and ordered;
+                last = self.values[part.len];
+                done += part.len;
+            }
+            if (!ordered or last >= S.end) return error.InvalidMz;
+        }
+        if (parameters.at != parameters.bytes.len) return error.InvalidMzPayload;
+        try rests.finish();
+        try steps.finish();
+    }
+
+    /// Writes a part's predictions with their small rests to `values`, in whole vectors.
+    fn predictPart(self: *Decoder, comptime kind: shifts.Kind, comptime axis: curves.Axis, curve: curves.Curve, scale: f64, rests: [*]const u8, len: usize) void {
+        const terms = curve.split();
+        var i: usize = 0;
+        while (i < len) : (i += 4) {
+            const mz = terms.at(axis, 4, self.places[i..][0..4].*);
+            const expected = shifts.predict(kind, 4, mz, self.amounts[i..][0..4].*, scale);
+            const stored: @Vector(4, u64) = @as(@Vector(4, u8), rests[i..][0..4].*);
+            const rest = (stored >> @splat(1)) ^ (@as(@Vector(4, u64), @splat(0)) -% (stored & @as(@Vector(4, u64), @splat(1))));
+            self.values[1 + i ..][0..4].* = expected +% rest;
+        }
+    }
+
+    // --- Steps ---
+
+    /// Reads the step columns. With `axes`, a spectrum whose entry is zero has no steps.
+    fn readSteps(self: *Decoder, reader: *Reader, header: common.BlockHeader, axes: ?[]const u8) !Steps {
+        const peak_counts = self.peak_counts[0..header.spectrum_count];
+        var steps: usize = 0;
+        var gaps: usize = 0;
+        var iterator = self.runs().iterator();
+        for (peak_counts, 0..) |n, i| {
+            const stepped = if (axes) |a| a[i] != 0 else true;
+            var left: usize = n;
+            while (left != 0) {
+                const pair = iterator.next(left);
+                left -= pair.len();
+                if (stepped and pair.zeros >= 2) gaps += 1;
+            }
+            if (stepped and n != 0) steps += n - 1;
+        }
+        const short = steps - gaps;
+        const bytes = try sized(u8, &self.steps, self.gpa, short + slack);
+        try self.coder.read(reader, bytes[0..short]);
+        const long = try reader.int(u32);
+        if (long > short) return error.InvalidMzPayload;
+        try self.coder.readPlanes(u32, reader, try sized(u32, &self.long_steps, self.gpa, long));
+        try self.coder.readPlanes(u32, reader, try sized(u32, &self.gaps, self.gpa, gaps));
+        return .{
+            .steps = bytes.ptr,
+            .gaps = self.gaps.items,
+            .long = self.long_steps.items,
+            .iterator = self.runs().iterator(),
+            .axes = axes,
+            .peak_counts = peak_counts,
+        };
+    }
+};
+
+/// Walks the step columns of a block, spectrum by spectrum.
+const Steps = struct {
+    /// Goes on for `slack` bytes after the last step.
+    steps: [*]const u8,
+    gaps: []const u32,
+    long: []const u32,
+    iterator: common.Runs.Iterator,
+    axes: ?[]const u8,
+    peak_counts: []const u32,
+    spectrum: usize = 0,
+
+    // The spectrum being read: its place so far, its peaks, the next peak, the next peak with a
+    // gap before it, and where the runs after that one start.
+    place: u64 = 0,
+    peaks: usize = 0,
+    peak: usize = 0,
+    gap: usize = 0,
+    pair_end: usize = 0,
+
+    /// Starts the next spectrum that has steps, whose first peak is at `place`.
+    fn begin(self: *Steps, peaks: usize, place: u32) void {
+        while (true) : (self.spectrum += 1) {
+            const n = self.peak_counts[self.spectrum];
+            const stepped = if (self.axes) |a| a[self.spectrum] != 0 else n != 0;
+            if (stepped) break;
+            var left: usize = n;
+            while (left != 0) left -= self.iterator.next(left).len();
+        }
+        self.spectrum += 1;
+        self.place = place;
+        self.peaks = peaks;
+        self.peak = 0;
+        self.pair_end = 0;
+        self.findGap();
+    }
+
+    fn findGap(self: *Steps) void {
+        while (self.pair_end < self.peaks) {
+            const start = self.pair_end;
+            const pair = self.iterator.next(self.peaks - start);
+            self.pair_end += pair.len();
+            if (pair.zeros >= 2) {
+                self.gap = start + pair.zeros / 2;
+                return;
+            }
+        }
+        self.gap = self.peaks;
+    }
+
+    /// Writes the places of the next `n` peaks, and maybe a few more of no meaning, to `places`.
+    /// Returns the last one in full.
+    fn fill(self: *Steps, places: []u32, n: usize) !u64 {
+        var done: usize = 0;
+        if (self.peak == 0) {
+            places[0] = @truncate(self.place);
+            self.peak = 1;
+            done = 1;
+        }
+        while (done < n) {
+            if (self.peak == self.gap) {
+                self.place += self.gaps[0];
+                self.gaps = self.gaps[1..];
+                places[done] = @truncate(self.place);
+                self.peak += 1;
+                done += 1;
+                self.findGap();
+                continue;
+            }
+            const count = @min(n - done, self.gap - self.peak);
+            try self.add(places[done..], count);
+            self.steps += count;
+            self.peak += count;
+            done += count;
+        }
+        return self.place;
+    }
+
+    /// Adds up the next `n` steps, all of them single bytes.
+    inline fn add(self: *Steps, places: []u32, n: usize) !void {
+        var i: usize = 0;
+        while (i < n) {
+            // Eight steps at once, when no sum of them passes a byte.
+            const word = std.mem.readInt(u64, self.steps[i..][0..8], .little);
+            if (word & 0xe0e0e0e0e0e0e0e0 == 0) {
+                const sums: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, word *% 0x0101010101010101));
+                places[i..][0..8].* = @as(@Vector(8, u32), @as(@Vector(8, u8), sums)) +% @as(@Vector(8, u32), @splat(@truncate(self.place)));
+                self.place += sums[@min(8, n - i) - 1];
+                i += 8;
+                continue;
+            }
+            for (i..@min(i + 8, n)) |k| {
+                const step = self.steps[k];
+                if (step == common.escape) {
+                    if (self.long.len == 0 or self.long[0] < common.escape) return error.InvalidMzPayload;
+                    self.place += self.long[0];
+                    self.long = self.long[1..];
+                } else self.place += step;
+                places[k] = @truncate(self.place);
+            }
+            i += 8;
+        }
+    }
+
+    /// Checks that nothing is left once every spectrum is read.
+    fn finish(self: Steps) !void {
+        if (self.long.len != 0) return error.InvalidMzPayload;
+    }
+};
+
+/// A rest too large for its byte in the prediction, and its peak in the part.
+const Patch = struct { peak: u32, rest: u64 };
+
+/// Walks the shifts and rests of a block's curves, spectrum by spectrum.
+fn Rests(comptime kind: shifts.Kind) type {
+    return struct {
+        const Self = @This();
+
+        jumps: []const u64,
+        long: []const u64,
+        iterator: common.Runs.Iterator,
+
+        // The spectrum being read: its shift, its peaks to go, and those of its current pair of
+        // runs.
+        shift: i64 = 0,
+        left: usize = 0,
+        in_pair: usize = 0,
+
+        fn begin(self: *Self, peaks: usize) void {
+            self.shift = 0;
+            self.left = peaks;
+            self.in_pair = 0;
+        }
+
+        /// Moves past the runs of a spectrum without a curve.
+        fn skip(self: *Self, peaks: usize) void {
+            var left = peaks;
+            while (left != 0) left -= self.iterator.next(left).len();
+        }
+
+        /// The rest a byte stands for.
+        fn whole(self: *Self, byte: u8) !u64 {
+            if (byte != common.escape) return unzigzag(u64, byte);
+            if (self.long.len == 0 or self.long[0] < common.escape) return error.InvalidMzPayload;
+            defer self.long = self.long[1..];
+            return unzigzag(u64, self.long[0]);
+        }
+
+        /// Writes the amount of each of the next peaks to `amounts`, and maybe a few more of no
+        /// meaning. Clears the rests that move the shift and returns how many it put in
+        /// `patches`. Both `part` and `amounts` go on for `slack` entries.
+        fn fill(self: *Self, part: []u8, amounts: []u64, patches: []Patch) !usize {
+            var n: usize = 0;
+            var peak: usize = 0;
+            while (peak < part.len) {
+                if (self.in_pair == 0) {
+                    self.in_pair = self.iterator.next(self.left).len();
+                    self.shift +%= @bitCast(unzigzag(u64, self.jumps[0]));
+                    self.jumps = self.jumps[1..];
+                }
+                const end = peak + @min(self.in_pair, part.len - peak);
+                self.in_pair -= end - peak;
+                self.left -= end - peak;
+                while (peak < end) {
+                    const still = @min(stillLen(part.ptr + peak, end - peak), end - peak);
+                    const amount = shifts.amountOf(kind, self.shift);
+                    // One more for the peak whose rest moves the shift, if there is one.
+                    var i: usize = 0;
+                    while (i <= still) : (i += 4) amounts[peak + i ..][0..4].* = @splat(amount);
+                    peak += still;
+                    if (peak == end) break;
+                    const rest = try self.whole(part[peak]);
+                    part[peak] = 0;
+                    patches[n] = .{ .peak = @intCast(peak), .rest = rest };
+                    n += 1;
+                    self.shift +%= shifts.move(kind, @bitCast(rest));
+                    peak += 1;
+                }
+            }
+            return n;
+        }
+
+        /// How many of the first `len` rests come before one that moves the shift. May count on
+        /// past `len`.
+        inline fn stillLen(rests: [*]const u8, len: usize) usize {
+            const V = @Vector(common.slack, u8);
+            var n: usize = 0;
+            while (n < len) : (n += common.slack) {
+                const moving: u16 = @bitCast(@as(V, rests[n..][0..common.slack].*) >= @as(V, @splat(shifts.moving)));
+                if (moving != 0) return n + @ctz(moving);
+            }
+            return n;
+        }
+
+        /// Checks that nothing is left once every spectrum is read.
+        fn finish(self: Self) !void {
+            if (self.jumps.len != 0 or self.long.len != 0) return error.InvalidMzPayload;
+        }
+    };
+}
+
+fn gather(comptime T: type, bytes: []const u8, stride: usize) T {
+    var v: T = 0;
+    for (0..@sizeOf(T)) |k| v |= @as(T, bytes[k * stride]) << @intCast(8 * k);
+    return v;
+}
+
+fn readVarint(reader: *Reader) !u32 {
+    var v: u32 = 0;
+    for (0..3) |k| {
+        const byte = try reader.int(u8);
+        v |= @as(u32, byte & 0x7f) << @intCast(7 * k);
+        if (byte < 0x80) return if (byte == 0 and k != 0) error.InvalidIntensityPayload else v;
+    }
+    return error.InvalidIntensityPayload;
 }

@@ -9,13 +9,12 @@
 //! class costs size only: every transform is reversible.
 //!
 //! Each stream is cut into chunks, each coded with the smallest of raw deflate, order-0 rANS,
-//! and four-context order-1 rANS (`exact_rans_simd.zig`), with the stream's previous tables
+//! and four-context order-1 rANS (`rans_simd.zig`), with the stream's previous tables
 //! when they cost less than new ones.
 
 const std = @import("std");
 const zipir = @import("zipir");
-const rans = @import("exact_rans.zig");
-const simd = @import("exact_rans_simd.zig");
+const simd = @import("rans");
 
 const Allocator = std.mem.Allocator;
 /// Raw deflate, for chunks whose bytes repeat and for the document sections.

@@ -112,10 +112,14 @@ run_lossy_validation() {
     fi
     echo "PASS lossy validation mismatch"
 
-    # The source's own m/z values are not on the lossy grid, and no error is smaller.
+    run_quiet 'lossy validation of exact values' "$mzarc" validate "$fixture" "$fixture" --mode=lossy
+    # The first m/z of the fixture is an f32, so its lowest byte is zero. One unit up it is
+    # neither exact nor on the lossy grid, and no error is smaller.
+    cp "$fixture" "$scratch/lossy-invalid.bin"
+    printf '\001' | dd of="$scratch/lossy-invalid.bin" bs=1 seek=28 conv=notrunc 2>/dev/null
     expect_rejection 'lossy validation of values off the grid' \
-        '*FAIL mz_quantized_values*PASS mz_max_observed_error 0.000000000000 Da*' 'error: ValidationFailed' \
-        "$mzarc" validate "$fixture" "$fixture" --mode=lossy
+        '*FAIL mz_quantized_values*PASS mz_max_observed_error 0.0000000000* Da*' 'error: ValidationFailed' \
+        "$mzarc" validate "$fixture" "$scratch/lossy-invalid.bin" --mode=lossy
 }
 
 round_trip() {
@@ -396,10 +400,10 @@ check_rejections() {
         "$mzarc" dump-inspect "$scratch/short.bin"
     expect_rejection 'inspect truncated archive' '' 'UnexpectedEndOfStream' \
         "$mzarc" inspect "$scratch/short.mzarc"
-    # Byte 56 is in the first block's header, after the file header and four order entries: the
-    # m/z scale of a lossy block, which the payload says nothing about.
+    # Byte 52 is in the first block's header, after the file header: the lowest byte of its
+    # earliest retention time.
     "$mzarc" encode "$mzml_expected" -o "$scratch/header.mzarc" --lossy >/dev/null
-    printf '\041' | dd of="$scratch/header.mzarc" bs=1 seek=56 conv=notrunc 2>/dev/null
+    printf '\041' | dd of="$scratch/header.mzarc" bs=1 seek=52 conv=notrunc 2>/dev/null
     expect_rejection 'inspect rejects a changed block header' '' 'error: ChecksumMismatch' \
         "$mzarc" inspect "$scratch/header.mzarc"
     expect_rejection 'decode rejects a changed block header' '' 'error: ChecksumMismatch' \

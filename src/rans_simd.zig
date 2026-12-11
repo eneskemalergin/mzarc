@@ -1,7 +1,7 @@
-//! Vector encoders and decoders for the exact mode's two rANS chunk coders: interleaved
-//! order-0 with 32 lanes (`exact_rans.O0(32)`) and segmented order-1 with 48 lanes, 12-bit
-//! frequencies, and four contexts (`exact_rans.IntP(48, 12)`, context shift 6). Each writes and
-//! reads exactly the bytes of its scalar reference.
+//! Vector encoders and decoders for the two rANS chunk coders: interleaved order-0 with 32 lanes
+//! (`rans.O0(32)`), which the block codec and the exact mode use, and segmented order-1 with 48
+//! lanes, 12-bit frequencies, and four contexts (`rans.IntP(48, 12)`, context shift 6), which the
+//! exact mode uses. Each writes and reads exactly the bytes of its scalar reference.
 //!
 //! With AVX2 eight lanes move at once: table lookups gather eight entries, and the 16-bit
 //! words a step needs or emits are moved to or from their lanes with `vpermd` and a 256-entry
@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const rans = @import("exact_rans.zig");
+const rans = @import("rans_scalar.zig");
 
 const Allocator = std.mem.Allocator;
 const P = 12;
@@ -33,6 +33,9 @@ pub const has_avx2 = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .sta
 pub const o0_lanes = 32;
 /// Lanes of the order-1 coder.
 pub const o1_lanes = 48;
+/// Bytes a decoder may load past the last word: a group's words are loaded together.
+pub const o0_pad = 2 * o0_lanes + 2;
+pub const o1_pad = 2 * o1_lanes + 2;
 /// Context shift of the order-1 coder: the previous byte's top two bits pick one of four tables.
 pub const o1_shift: u3 = 6;
 const o1_contexts = 256 >> o1_shift;
@@ -291,17 +294,24 @@ pub fn o0BuildTable(freq_bytes: *const [512]u8, table: *O0Table) !void {
 
 /// Decodes the states, words, and padding of an order-0 chunk with a built table.
 pub fn o0DecodeBody(table: *const O0Table, body: []const u8, out: []u8) !void {
+    if (body.len < o0_pad) return error.Truncated;
+    const limit = body.len - o0_pad;
+    try o0DecodeWords(table, body, limit, out);
+    for (body[limit..]) |b| if (b != 0) return error.BadPadding;
+}
+
+/// Decodes the states and words in `enc[0..limit]`. `enc` goes on for at least `o0_pad` bytes
+/// of any value, which the decoder may load but never uses.
+pub fn o0DecodeWords(table: *const O0Table, enc: []const u8, limit: usize, out: []u8) !void {
     const L = o0_lanes;
-    const pad = 2 * L + 2;
-    if (body.len < L * 4 + pad) return error.Truncated;
-    const enc = body;
+    if (limit < L * 4) return error.Truncated;
+    std.debug.assert(enc.len >= limit + o0_pad);
     var st: [L]u32 = undefined;
     for (&st, 0..) |*s, j| {
         s.* = std.mem.readInt(u32, enc[4 * j ..][0..4], .little);
         if (s.* < word_lower) return error.BadState;
     }
     var p: usize = L * 4;
-    const limit = enc.len - pad;
     const n = out.len;
     var i: usize = 0;
     if (has_avx2) {
@@ -341,7 +351,6 @@ pub fn o0DecodeBody(table: *const O0Table, body: []const u8, out: []u8) !void {
     }
     if (p != limit) return error.TrailingData;
     for (st) |s| if (s != word_lower) return error.BadState;
-    for (enc[limit..]) |b| if (b != 0) return error.BadPadding;
 }
 
 // --- Order-1 ---
@@ -514,18 +523,24 @@ pub fn o1BuildTables(table_bytes: []const u8, table: *O1Tables) !void {
 /// the bitmap leaves out has an all-zero table, which decodes to garbage the chunk's own end
 /// checks or the document checksum reject.
 pub fn o1DecodeBody(table: *const O1Tables, body: []const u8, out: []u8) !void {
+    if (body.len < o1_pad) return error.Truncated;
+    const limit = body.len - o1_pad;
+    try o1DecodeWords(table, body, limit, out);
+    for (body[limit..]) |b| if (b != 0) return error.BadPadding;
+}
+
+/// Decodes the states and words in `enc[0..limit]`. `enc` goes on for at least `o1_pad` bytes
+/// of any value, which the decoder may load but never uses.
+pub fn o1DecodeWords(table: *const O1Tables, enc: []const u8, limit: usize, out: []u8) !void {
     const L = o1_lanes;
-    const pad = 2 * L + 2;
-    if (out.len < o1_min_len) return error.Truncated;
-    const enc = body;
-    if (enc.len < L * 4 + pad) return error.Truncated;
+    if (out.len < o1_min_len or limit < L * 4) return error.Truncated;
+    std.debug.assert(enc.len >= limit + o1_pad);
     var st: [L]u32 = undefined;
     for (&st, 0..) |*s, j| {
         s.* = std.mem.readInt(u32, enc[4 * j ..][0..4], .little);
         if (s.* < word_lower) return error.BadState;
     }
     var p: usize = L * 4;
-    const limit = enc.len - pad;
     const n = out.len;
     const seg = n / L;
     const tbl: [*]const u32 = table;
@@ -599,7 +614,6 @@ pub fn o1DecodeBody(table: *const O1Tables, body: []const u8, out: []u8) !void {
     }
     if (p != limit) return error.TrailingData;
     for (st) |s| if (s != word_lower) return error.BadState;
-    for (enc[limit..]) |b| if (b != 0) return error.BadPadding;
 }
 
 // --- Tests ---
@@ -617,7 +631,7 @@ fn testBytes(r: std.Random, buf: []u8, shape: usize) void {
     }
 }
 
-test "[property] - [exact order-0 rANS]: the fast encoder and decoder match the scalar coder" {
+test "[property] - [order-0 rANS]: the fast encoder and decoder match the scalar coder" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(57);
     const r = prng.random();
@@ -644,7 +658,7 @@ test "[property] - [exact order-0 rANS]: the fast encoder and decoder match the 
     }
 }
 
-test "[property] - [exact order-1 rANS]: the fast encoder and decoder match the scalar coder" {
+test "[property] - [order-1 rANS]: the fast encoder and decoder match the scalar coder" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(58);
     const r = prng.random();
@@ -676,7 +690,7 @@ test "[property] - [exact order-1 rANS]: the fast encoder and decoder match the 
     }
 }
 
-test "[failure] - [exact order-1 rANS]: fixed tables refuse a pair they give no frequency" {
+test "[failure] - [order-1 rANS]: fixed tables refuse a pair they give no frequency" {
     const gpa = std.testing.allocator;
     var buf: [500]u8 = undefined;
     for (&buf, 0..) |*b, i| b.* = @truncate(i % 7);

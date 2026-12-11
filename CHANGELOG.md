@@ -6,22 +6,27 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+Three changes need action:
+
+- **Encode Dump V1 files again.** Their archives have a new layout. `decode` and `inspect` refuse an archive that 0.5.0 or an earlier version wrote (`ArchiveFromEarlierVersion`), and those versions refuse one that this version wrote (`NonzeroReserved`). Archives of mzML documents still decode.
+- **Remove `--mz-rans-min-gain` and `--intensity-rans-min-gain` from `encode` commands.** A command with either option stops with an error.
+- **Read the new names in the output of `inspect --json`.** `spectrum_metadata_bytes` covers what `global_order_bytes`, `scan_id_bytes`, `rt_bytes`, `precursor_bytes`, and `peak_count_bytes` gave. `mz_bytes` and `intensity_bytes` each take the place of a metadata and a payload field.
+
 ### Changed
 
-- **Dump V1 archives:**
-  - The checksum of each block covers the block's header as well as its payload. In a lossy archive, one damaged byte in the header's m/z scale, level count, or intensity scale used to decode to other values without an error. Sizes and decoded values do not change.
-  - Archives written by 0.5.0 and earlier must be encoded again: `decode` and `inspect` refuse them by name (`ArchiveFromEarlierVersion`). Those versions refuse archives written by this one (`ChecksumMismatch`). Archives of mzML documents are not affected.
-- **Memory:**
-  - `encode` and `decode` of Dump V1 keep less for each spectrum of the file: 4 bytes instead of about 35 to encode, and about 8 instead of 15 to decode. At the limit of 500,000 spectra, with 10 peaks each, encode takes 2.8 MiB instead of 17.8 and decode 4.9 instead of 8.1. Archives are unchanged.
-- **Speed:**
-  - Exact mzML archives are faster to write and to read on CPUs without AVX2. The archives do not change.
+- **Size of Dump V1 archives** (`encode`): lossless archives of centroid spectra are about a tenth smaller or more, and lossy ones a fifth to a third. Archives of profile spectra take about a quarter of the bytes or less, because m/z values are stored as positions on the instrument's calibration curve or in a dictionary of the values that repeat. Files with many small spectra gain more, because a block holds up to 1,024 spectra (before, 128).
+- **Exact values in lossy Dump V1 archives** (`encode --lossy`, `validate --mode=lossy`): a block keeps its m/z values when all of them are f32 values stored as f64, as many instruments write them, and its intensities when all of them are whole numbers. `validate` accepts a value that did not change.
+- **Speed and memory** (`encode`, `decode`): Dump V1 archives take less memory to write and to read, most of all with many spectra. On CPUs without AVX2, exact mzML archives are faster in both directions.
+- **Block reports** (`inspect --blocks`, `encode --verbose-blocks`): each block is listed with the bytes and the layout of its m/z values and intensities, such as `f64_bits/curve` and `integers/line`.
+
+### Removed
+
+- **Thresholds for rANS** (`--mz-rans-min-gain`, `--intensity-rans-min-gain`): `encode` estimates the size of every coding and takes the smallest.
 
 ### Fixed
 
-- **Dump V1 archives:**
-  - Refuse a lossy block without peaks whose intensity scale, width, or base is not zero. `encode` always writes zeros there.
-- **Commands:**
-  - `validate` fails its `mz_max_observed_error` line when an m/z error is larger than the half-step and f64 rounding allow. The line used to say `PASS` whatever the error was; the exit status was right.
+- **Damage outside the payload** (`decode`, `inspect`): the checksum of a block covers its header and the order of its spectra as well as its payload. Before, one damaged byte in the header of a lossy block could change the decoded values without an error.
+- **m/z error check** (`validate`): the `mz_max_observed_error` line fails when an error is larger than the half-step and f64 rounding allow. Before, it said `PASS` whatever the error was, and only the exit status was right.
 
 ## [0.5.0] - 2026-12-05
 

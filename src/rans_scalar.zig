@@ -1,6 +1,5 @@
-//! Scalar reference coders for the exact mode's array chunks: interleaved order-0 rANS and
-//! segmented order-1 rANS, both with one shared stream of 16-bit words. `exact_rans_simd.zig`
-//! writes and reads the same bytes eight lanes at a time.
+//! Scalar reference rANS coders: interleaved order-0 and segmented order-1, both with one shared
+//! stream of 16-bit words. `rans_simd.zig` writes and reads the same bytes eight lanes at a time.
 //!
 //! Frequencies are 12-bit (`normalizeTo`). Decoders reject bad tables, states, truncation,
 //! trailing words, and nonzero padding.
@@ -639,7 +638,7 @@ test "[differential] - [frequencies]: equal the ones handed out unit by unit" {
     try std.testing.expect(short > 500 and over > 500);
 }
 
-test "[property] - [exact order-0 rANS]: round trips every length and lane count" {
+test "[property] - [order-0 rANS]: round trips every length and lane count" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(51);
     const r = prng.random();
@@ -658,7 +657,7 @@ test "[property] - [exact order-0 rANS]: round trips every length and lane count
     }
 }
 
-test "[property] - [exact order-1 rANS]: round trips every length, context shift, and lane count" {
+test "[property] - [order-1 rANS]: round trips every length, context shift, and lane count" {
     const gpa = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(49);
     const r = prng.random();
@@ -680,7 +679,7 @@ test "[property] - [exact order-1 rANS]: round trips every length, context shift
     }
 }
 
-test "[failure] - [exact order-0 rANS]: rejects a damaged chunk" {
+test "[failure] - [order-0 rANS]: rejects a damaged chunk" {
     const gpa = std.testing.allocator;
     var buf: [1000]u8 = undefined;
     for (&buf, 0..) |*b, i| b.* = @truncate(i * 7);

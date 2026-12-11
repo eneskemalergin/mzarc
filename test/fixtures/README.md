@@ -86,8 +86,8 @@ What each file exercises:
 
 - `empty.bin`: empty spectra; exercises zero-peak path.
 - `single_peak.bin`: one-peak spectra; minimal delta array.
-- `constant_mz.bin`: all peaks at same m/z; FOR range = 0.
-- `full_range.bin`: peaks at m/z 50 and 6000; maximum FOR range.
+- `constant_mz.bin`: all peaks at the same m/z; every difference is 0.
+- `full_range.bin`: peaks at m/z 50 and 6000; the largest differences.
 - `zero_intensity.bin`: zero-intensity peaks mixed with normal ones.
 - `near_min_intensity.bin`: intensity approx 1e-38 (near f32 minimum positive normal).
 - `near_max_intensity.bin`: intensity approx 1e+37 (near f32 maximum; avoids inf).
@@ -95,7 +95,7 @@ What each file exercises:
 - `dense.bin`: large spectra; multi-block encoding at scale.
 - `identical_block.bin`: one full block of identical spectra; zero residuals.
 - `random_block.bin`: fully random m/z+intensity; worst-case residuals.
-- `split_exp_narrow.bin`: intensities in one decade (2^16..2^17); exponent FOR bit-width = 1.
-- `split_exp_degenerate.bin`: all intensities identical; exponent FOR bit-width = 0, exercises zero-length payload path.
+- `split_exp_narrow.bin`: intensities from 34,816 to 122,880, whose f32 values have two exponents.
+- `split_exp_degenerate.bin`: all intensities identical; every column of them repeats one byte.
 
 Total corpus: 13 files, ~5.99 MiB. All files pass `validate-adversarial` lossless round-trip.

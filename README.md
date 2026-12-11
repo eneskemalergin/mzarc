@@ -45,7 +45,7 @@ mzML -> mzarc dump -> Dump V1 -> mzarc encode -> .mzarc -> mzarc decode -> Dump 
 ```
 
 - **mzML documents.** Exact mode restores the source file byte for byte. Lossy mode quantizes spectrum m/z (f64) and intensity arrays and changes nothing else; m/z arrays whose values are f32 stored as f64, as many instruments write them, come back exact: metadata, identifiers, other arrays, chromatograms, and XML text stay as they were, and decode rebuilds `encodedLength`, the index offsets, and `fileChecksum` for the new byte positions. The decoded document carries no marker of the lossy step; only the archive records it, so keep or label lossy outputs yourself. On the 75.55 MiB reference file, exact mode writes 30.00% of the source and lossy mode 20.56% ([bench/README.md](bench/README.md)).
-- **Dump V1 spectra.** Spectrum-aware transforms and entropy coding compress the fields Dump V1 retains, one active block at a time, with a lossless mode and a controlled lossy intensity mode.
+- **Dump V1 spectra.** Blocks of up to 1,024 spectra hold the fields Dump V1 retains, and each block decodes alone. m/z values become differences, places in a dictionary of the values that repeat, or, for profile spectra, positions on the instrument's calibration curve; the bytes then go through rANS or deflate. Lossless mode returns every field exactly. Lossy mode quantizes intensities, and m/z values that need f64, within stated limits.
 
 The `.mzarc` 1.0 format remains under development, so no mode is use-ready yet.
 
@@ -94,7 +94,7 @@ Decode and validate a lossless round trip:
 
 `validate` compares two Dump V1 files value by value. It does not check that `encode` would take them.
 
-The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. On x86-64 it also carries a copy of the exact archives' codec built for x86-64-v3 and uses it on CPUs that support that level; both copies write the same bytes. `-Dexact-v3=false` leaves the copy out, for a binary of 1.1 MB instead of 1.9 MB. Run `zig build` for a native-host Debug binary with symbols.
+The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. On x86-64 it also carries a copy of the exact archives' codec built for x86-64-v3 and uses it on CPUs that support that level; both copies write the same bytes. `-Dexact-v3=false` leaves the copy out, for a binary of 1.2 MB instead of 1.9 MB. Run `zig build` for a native-host Debug binary with symbols.
 
 ## Benchmark
 
@@ -130,9 +130,9 @@ Every tool ran in the same batch on one shared host, so the comparison is fair w
 
 ## Format and validation
 
-Format 1.0 defines Dump V1, its numeric transforms, every stored field, and the reader rejection rules. The codec is single-threaded, preserves global scan order, and leaves an existing destination unchanged when encode or decode fails. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. It accepts at most 500,000 spectra and 500,000 blocks. Each block is limited to 128 spectra and 524,288 peaks, with derived payload limits checked before proportional allocation or read. These limits keep the measured 64-bit process below the 64 MiB release ceiling; final supported-host confirmation is still pending.
+Format 1.0 defines Dump V1, its numeric transforms, every stored field, and the reader rejection rules. The codec is single-threaded, preserves global scan order, and leaves an existing destination unchanged when encode or decode fails. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. It accepts at most 500,000 spectra and 500,000 blocks. Each block is limited to 1,024 spectra and 524,288 peaks, with derived payload limits checked before proportional allocation or read. These limits keep the measured 64-bit process below the 64 MiB release ceiling; final supported-host confirmation is still pending.
 
-Lossless mode returns every accepted Dump V1 field with the same bits, including each supported f64 m/z value. Lossy m/z uses a nominal half-step of 0.000001 Da at the default scale, plus normal f64 operation rounding. The validator recomputes that transform and requires the decoded f64 bits to match. Intensity error is checked in `log1p` space; its format-wide limit depends on `--intensity-quant` and is about 0.5430% on `1 + intensity` at the default 16,384 levels. A custom validation level must match the value used for encoding.
+Lossless mode returns every accepted Dump V1 field with the same bits, including each supported f64 m/z value. Lossy mode decides for each block: m/z values stay exact when all of them are f32 values stored as f64, and intensities when all of them are whole numbers below 2^31. Other m/z values are quantized with a nominal half-step of 0.000001 Da at the default scale, plus normal f64 operation rounding. The validator accepts a value that did not change; for any other it recomputes the transform and requires the decoded f64 bits to match. Intensity error is checked in `log1p` space; its format-wide limit depends on `--intensity-quant` and is about 0.5430% on `1 + intensity` at the default 16,384 levels. A custom validation level must match the value used for encoding.
 
 Format 1.0 is not use-ready yet. Development archives may need regeneration, and compatibility with earlier development layouts is not promised. A Dump V1 archive written by version 0.5.0 or earlier is refused with `ArchiveFromEarlierVersion`; encode the dump again. Archives of mzML documents still decode.
 
@@ -208,8 +208,8 @@ Concurrency remains outside the current product scope.
   - **Relationship:** Design reference, not vendored code.
   - **Credit:** Jarek Duda for asymmetric numeral systems and Fabian Giesen for the byte-aligned reference implementation, interleaved rANS, and notes.
   - **Terms:** [`ryg_rans` is released into the public domain](https://github.com/rygorous/ryg_rans/blob/master/LICENSE).
-  - **Logic used:** The reverse-order encoder, state update, and byte-renormalization model behind order-0 rANS; for exact mzML archives, interleaved states that share one stream of 16-bit words.
-  - **How it is used:** `src/rans.zig` implements a local 32-bit rANS codec with 12-bit frequency precision, its own normalized frequency table and wire layout, and mzarc-specific validation. `src/exact_rans.zig` and `src/exact_rans_simd.zig` implement the exact mode's order-0 and order-1 coders with 32 and 48 states, in AVX2 loops and in scalar loops that write the same bytes.
+  - **Logic used:** The reverse-order encoder, the state update, and interleaved states that share one stream of 16-bit words.
+  - **How it is used:** `src/rans_scalar.zig` and `src/rans_simd.zig` implement 32-bit rANS with 12-bit frequencies, mzarc's own frequency tables and wire layout, and checks for damaged input: an order-0 coder with 32 states for both kinds of archive and an order-1 coder with 48 states for exact mzML archives, in AVX2 loops and in scalar loops that write the same bytes.
 
 <p align="center">
   <picture>

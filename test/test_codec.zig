@@ -6,25 +6,39 @@ const block = @import("block");
 const codec = @import("codec");
 const quantize = @import("quantize");
 
+/// One MS1 spectrum with the peaks (100.0, 10.0), (100.5, 0.0), and (101.5, 20.5), written by
+/// hand from the format's description.
 const KNOWN_MZARC = [_]u8{
+    // Magic, version 1.0, flags, block size, block layout, spectra, blocks, peaks.
     0x4d, 0x5a, 0x41, 0x52, 0x01, 0x00, 0x00, 0x00,
-    0x0b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
     0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x39,
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // Block header: spectra, MS level, peaks, no scales, the two layouts, no log scale, the
+    // retention time twice, payload and dump bytes, checksum.
+    0x01, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x3f,
-    0x3f, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
-    0x5b, 0x70, 0x13, 0xa3, 0x00, 0x01, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00,
-    0x00, 0x00, 0x04, 0x00, 0x00, 0xc8, 0x42, 0x00,
-    0x00, 0x20, 0x41,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x3f,
+    0x00, 0x00, 0xa0, 0x3f, 0x48, 0x00, 0x00, 0x00,
+    0x40, 0x00, 0x00, 0x00, 0xe9, 0x6a, 0x55, 0xa5,
+    // The spectrum, a stored chunk: place, scan id, retention time, precursor, peak count.
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x03, 0x02,
+    0x01, 0x00, 0x00, 0xa0, 0x3f, 0x9f, 0xc8, 0x93,
+    0xa4, 0xeb, 0xd1, 0x7b, 0x40, 0x03, 0x00, 0x00,
+    0x00,
+    // Runs of zeros, 0 and 1 long, and of other values, both 1 long.
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x00, 0x00, 0x00, 0x01, 0x01,
+    // Four planes of the bits of 10.0 and 20.5, three of one repeated byte.
+    0x01, 0x00,
+    0x01, 0x00, 0x00, 0x20, 0xa4, 0x01, 0x41,
+    // Eight planes of the first m/z's bits, zigzag coded.
+    0x01,
+    0x00, 0x01, 0x00, 0x01, 0x90, 0x01, 0x85, 0x01,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+    // Four planes of the differences 0x10000 and 0x20000.
+    0x01,
+    0x00, 0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00,
 };
 
 const KNOWN_MZARC_FUZZ_CORPUS = [_]u8{ @intCast(KNOWN_MZARC.len), 0x00, 0x00, 0x00 } ++ KNOWN_MZARC;
@@ -99,20 +113,20 @@ const SyntheticCorpus = struct {
 
 fn expectByteBreakdownSums(inspection: codec.Inspection, encoded_len: usize) !void {
     const bytes = inspection.byte_breakdown;
-    const computed_total = bytes.file_header_bytes + bytes.global_order_bytes + bytes.block_header_bytes + bytes.scan_id_bytes + bytes.rt_bytes + bytes.precursor_bytes + bytes.peak_count_bytes + bytes.mz_metadata_bytes + bytes.mz_payload_bytes + bytes.intensity_metadata_bytes + bytes.intensity_payload_bytes;
+    const computed_total = bytes.file_header_bytes + bytes.block_header_bytes + bytes.spectrum_metadata_bytes + bytes.mz_bytes + bytes.intensity_bytes;
 
     try std.testing.expectEqual(encoded_len, bytes.total_bytes);
     try std.testing.expectEqual(encoded_len, computed_total);
 
     var summed_block_bytes: usize = 0;
     for (inspection.blocks) |block_info| {
-        const block_bytes = block_info.byte_breakdown;
-        try std.testing.expectEqual(block_info.total_bytes, block_bytes.total_bytes);
-        try std.testing.expectEqual(@as(usize, block_info.header.payload_bytes), block_bytes.scan_id_bytes + block_bytes.rt_bytes + block_bytes.precursor_bytes + block_bytes.peak_count_bytes + block_bytes.mz_metadata_bytes + block_bytes.mz_payload_bytes + block_bytes.intensity_metadata_bytes + block_bytes.intensity_payload_bytes);
-        summed_block_bytes += block_bytes.total_bytes;
+        const parts = block_info.parts;
+        try std.testing.expectEqual(@as(usize, block_info.header.payload_bytes), parts.spectra + parts.mz + parts.intensity);
+        try std.testing.expectEqual(block_info.total_bytes, block.header_len + block_info.header.payload_bytes);
+        summed_block_bytes += block_info.total_bytes;
     }
 
-    try std.testing.expectEqual(encoded_len, bytes.file_header_bytes + bytes.global_order_bytes + summed_block_bytes);
+    try std.testing.expectEqual(encoded_len, bytes.file_header_bytes + summed_block_bytes);
 }
 
 fn makeSyntheticCorpus(allocator: std.mem.Allocator, spectrum_count: usize) !SyntheticCorpus {
@@ -203,21 +217,18 @@ fn makePseudoRandomCorpus(allocator: std.mem.Allocator, seed: u64, spectrum_coun
 }
 
 test "[integration] - [format 1.0 bytes]: matches a hand-written archive" {
-    var mz = [_]f64{100.0};
-    var intensity = [_]f32{10.0};
+    var mz = [_]f64{ 100.0, 100.5, 101.5 };
+    var intensity = [_]f32{ 10.0, 0.0, 20.5 };
     const spectra = [_]binary_reader.RawSpectrum{.{
-        .scan_id = 1,
-        .rt_seconds = 1.0,
+        .scan_id = 0x01020304,
+        .rt_seconds = 1.25,
         .ms_level = 1,
-        .precursor_mz = 0.0,
+        .precursor_mz = 445.12003,
         .mz = &mz,
         .intensity = &intensity,
     }};
 
-    const written = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &spectra, .{
-        .block_options = .{ .mode = .lossless },
-        .block_size = 1,
-    });
+    const written = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &spectra, .{ .block_size = 1 });
     defer std.testing.allocator.free(written);
     try std.testing.expectEqualSlices(u8, &KNOWN_MZARC, written);
 
@@ -227,17 +238,11 @@ test "[integration] - [format 1.0 bytes]: matches a hand-written archive" {
     try std.testing.expectEqual(@as(u16, 0), inspection.header.version_minor);
     try std.testing.expectEqual(@as(u32, 1), inspection.header.spectrum_count);
     try std.testing.expectEqual(@as(u32, 1), inspection.header.block_count);
-    try std.testing.expectEqual(@as(u64, 1), inspection.header.total_peaks);
+    try std.testing.expectEqual(@as(u64, 3), inspection.header.total_peaks);
 
     const decoded = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, &KNOWN_MZARC, .{});
     defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    try std.testing.expectEqual(@as(u32, 1), decoded[0].scan_id);
-    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 1.0))), @as(u32, @bitCast(decoded[0].rt_seconds)));
-    try std.testing.expectEqual(@as(u8, 1), decoded[0].ms_level);
-    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(decoded[0].precursor_mz)));
-    try expectMzBits(&mz, decoded[0].mz);
-    try std.testing.expectEqualSlices(f32, &intensity, decoded[0].intensity);
+    try expectLosslessRoundTrip(&spectra, decoded);
 }
 
 test "[failure] - [format 1.0 truncation]: rejects every proper prefix" {
@@ -255,7 +260,7 @@ test "[fuzz] - [.mzarc inspector]: handles bounded arbitrary bytes without leaki
     });
 }
 
-test "codec lossless round-trip preserves original global order" {
+test "codec lossless round-trip preserves the order of the dump" {
     // All m/z values are f32-exact so the round-trip is bit-exact.
     var mz_ms2_a = [_]f64{ 400.0, 401.0 };
     var intensity_ms2_a = [_]f32{ 10.0, 11.0 };
@@ -278,7 +283,6 @@ test "codec lossless round-trip preserves original global order" {
 
     try std.testing.expectEqual(@as(u32, 3), inspection.header.spectrum_count);
     try std.testing.expectEqual(@as(u32, 2), inspection.header.block_count);
-    try std.testing.expect((inspection.header.flags & codec.flag_has_global_order) != 0);
     try std.testing.expectEqual(@as(usize, 1), inspection.ms1_block_count);
     try std.testing.expectEqual(@as(usize, 1), inspection.ms2_block_count);
 
@@ -352,32 +356,41 @@ test "codec lossless round-trip preserves order and spectra across many interlea
     try expectLosslessRoundTrip(&input, decoded);
 }
 
-test "[failure] - [global order table]: inspector and decoder reject duplicates" {
-    var mz_ms2 = [_]f64{400.00000125};
-    var intensity_ms2 = [_]f32{10.0};
-    var mz_ms1 = [_]f64{100.00000125};
-    var intensity_ms1 = [_]f32{1.0};
-
+test "[failure] - [spectrum order]: every reader refuses a place used twice or outside the dump" {
+    var mz = [_]f64{400.0};
+    var intensity = [_]f32{10.5};
     const input = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 20, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 600.1, .mz = mz_ms2[0..], .intensity = intensity_ms2[0..] },
-        .{ .scan_id = 10, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz_ms1[0..], .intensity = intensity_ms1[0..] },
+        .{ .scan_id = 20, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 600.1, .mz = &mz, .intensity = &intensity },
+        .{ .scan_id = 10, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
     };
-
-    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{ .block_options = .{ .mode = .lossless }, .block_size = 1 });
+    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{});
     defer std.testing.allocator.free(encoded);
+    const inspection = try codec.inspectAlloc(std.testing.allocator, encoded);
+    defer codec.freeInspection(std.testing.allocator, inspection);
+    const second = encoded[inspection.blocks[1].offset..];
 
-    const tampered = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(tampered);
-
-    const order_offset = codec.header_len;
-    std.mem.writeInt(u32, tampered[order_offset..][0..@sizeOf(u32)], 0, .little);
-    std.mem.writeInt(u32, tampered[order_offset + @sizeOf(u32) ..][0..@sizeOf(u32)], 0, .little);
-
-    try std.testing.expectError(
-        error.InvalidOrderTable,
-        codec.inspectAlloc(std.testing.allocator, tampered),
-    );
-    try std.testing.expectError(error.InvalidOrderTable, codec.decodeFileAlloc(std.testing.io, std.testing.allocator, tampered, .{}));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input_path = try tmpPath(std.testing.allocator, &tmp, "input.mzarc");
+    defer std.testing.allocator.free(input_path);
+    const output_path = try tmpPath(std.testing.allocator, &tmp, "output.bin");
+    defer std.testing.allocator.free(output_path);
+    // The MS1 spectrum comes first and stands at 1, the MS2 spectrum at 0.
+    for ([_]u32{ 0, 1, 2, std.math.maxInt(u32) }) |place| {
+        // The place follows the tag of a stored chunk, the payload's first.
+        std.mem.writeInt(u32, second[block.header_len + 1 ..][0..4], place, .little);
+        resealBlock(second);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzarc", .data = encoded });
+        if (place == 0) {
+            const decoded = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{});
+            defer binary_reader.freeSpectra(std.testing.allocator, decoded);
+            try expectLosslessRoundTrip(&input, decoded);
+            continue;
+        }
+        try std.testing.expectError(error.InvalidSpectrumIndex, codec.inspectAlloc(std.testing.allocator, encoded));
+        try std.testing.expectError(error.InvalidSpectrumIndex, codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{}));
+        try std.testing.expectError(error.InvalidSpectrumIndex, codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{}));
+    }
 }
 
 test "[failure] - [.mzarc totals]: rejects spectrum counts that disagree with blocks" {
@@ -390,20 +403,15 @@ test "[failure] - [.mzarc totals]: rejects spectrum counts that disagree with bl
         .{ .scan_id = 11, .rt_seconds = 2.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz_b[0..], .intensity = intensity_b[0..] },
     };
 
-    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{ .block_options = .{ .mode = .lossless }, .block_size = 2 });
+    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{ .block_options = .{ .mode = .lossless }, .block_size = 4 });
     defer std.testing.allocator.free(encoded);
 
-    const blocks = encoded[codec.header_len + @sizeOf(u32) * input.len ..];
+    const blocks = encoded[codec.header_len..];
 
     var inflated: std.ArrayList(u8) = .empty;
     defer inflated.deinit(std.testing.allocator);
     try inflated.appendSlice(std.testing.allocator, encoded[0..codec.header_len]);
     std.mem.writeInt(u32, inflated.items[16..20], 3, .little);
-    var inflated_order: [12]u8 = undefined;
-    std.mem.writeInt(u32, inflated_order[0..4], 0, .little);
-    std.mem.writeInt(u32, inflated_order[4..8], 1, .little);
-    std.mem.writeInt(u32, inflated_order[8..12], 2, .little);
-    try inflated.appendSlice(std.testing.allocator, &inflated_order);
     try inflated.appendSlice(std.testing.allocator, blocks);
     try std.testing.expectError(error.FileCountMismatch, codec.decodeFileAlloc(std.testing.io, std.testing.allocator, inflated.items, .{}));
 
@@ -411,9 +419,6 @@ test "[failure] - [.mzarc totals]: rejects spectrum counts that disagree with bl
     defer deflated.deinit(std.testing.allocator);
     try deflated.appendSlice(std.testing.allocator, encoded[0..codec.header_len]);
     std.mem.writeInt(u32, deflated.items[16..20], 1, .little);
-    var deflated_order: [4]u8 = undefined;
-    std.mem.writeInt(u32, deflated_order[0..4], 0, .little);
-    try deflated.appendSlice(std.testing.allocator, &deflated_order);
     try deflated.appendSlice(std.testing.allocator, blocks);
     try std.testing.expectError(error.FileCountMismatch, codec.decodeFileAlloc(std.testing.io, std.testing.allocator, deflated.items, .{}));
 }
@@ -451,8 +456,7 @@ test "[failure] - [.mzarc reader]: rejects invalid metadata and trailing data" {
 
     const bad_ms_level = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_ms_level);
-    const block_offset = codec.header_len + @sizeOf(u32) * input.len;
-    bad_ms_level[block_offset + 2] = 3;
+    bad_ms_level[codec.header_len + 2] = 3;
     try std.testing.expectError(error.UnsupportedMsLevel, codec.inspectAlloc(std.testing.allocator, bad_ms_level));
 }
 
@@ -477,12 +481,18 @@ test "[failure] - [.mzarc header fields]: rejects reserved and inconsistent valu
         codec.inspectAlloc(std.testing.allocator, unknown_flags),
     );
 
-    const nonzero_reserved = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(nonzero_reserved);
-    std.mem.writeInt(u16, nonzero_reserved[14..16], 1, .little);
+    const other_layout = try std.testing.allocator.dupe(u8, encoded);
+    defer std.testing.allocator.free(other_layout);
+    std.mem.writeInt(u16, other_layout[14..16], codec.block_layout + 1, .little);
     try std.testing.expectError(
-        error.NonzeroReserved,
-        codec.inspectAlloc(std.testing.allocator, nonzero_reserved),
+        error.UnsupportedBlockLayout,
+        codec.inspectAlloc(std.testing.allocator, other_layout),
+    );
+    // Releases up to 0.5.0 left the field at zero.
+    std.mem.writeInt(u16, other_layout[14..16], 0, .little);
+    try std.testing.expectError(
+        error.ArchiveFromEarlierVersion,
+        codec.inspectAlloc(std.testing.allocator, other_layout),
     );
 
     const wrong_contents = try std.testing.allocator.dupe(u8, encoded);
@@ -493,19 +503,29 @@ test "[failure] - [.mzarc header fields]: rejects reserved and inconsistent valu
         codec.inspectAlloc(std.testing.allocator, wrong_contents),
     );
 
-    const wrong_mode = try std.testing.allocator.dupe(u8, encoded);
+    intensity[0] = 1.5;
+    const wrong_mode = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{
+        .block_options = .{ .mode = .lossy },
+    });
     defer std.testing.allocator.free(wrong_mode);
-    std.mem.writeInt(u32, wrong_mode[8..12], flags & ~codec.flag_lossless, .little);
+    std.mem.writeInt(u32, wrong_mode[8..12], flags, .little);
     try std.testing.expectError(
         error.FileFlagsMismatch,
         codec.inspectAlloc(std.testing.allocator, wrong_mode),
     );
 
-    const too_small_block_size = try std.testing.allocator.dupe(u8, encoded);
+    // Blocks of three spectra and of one, in a file that allows two or one.
+    const four = [_]binary_reader.RawSpectrum{ input[0], input[1], input[0], input[1] };
+    const too_small_block_size = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &four, .{ .block_size = 3 });
     defer std.testing.allocator.free(too_small_block_size);
-    std.mem.writeInt(u16, too_small_block_size[12..14], 1, .little);
+    std.mem.writeInt(u16, too_small_block_size[12..14], 2, .little);
     try std.testing.expectError(
         error.InvalidBlockSize,
+        codec.inspectAlloc(std.testing.allocator, too_small_block_size),
+    );
+    std.mem.writeInt(u16, too_small_block_size[12..14], 1, .little);
+    try std.testing.expectError(
+        error.BlockCountMismatch,
         codec.inspectAlloc(std.testing.allocator, too_small_block_size),
     );
 }
@@ -533,43 +553,14 @@ test "[failure] - [.mzarc inspector]: verifies block checksums" {
     );
 }
 
-test "[failure] - [.mzarc reader]: names an archive sealed without its block headers" {
-    // Releases up to 0.5.0 stored the checksum of the payload alone.
-    var archive = KNOWN_MZARC;
-    const known_block = archive[codec.header_len + @sizeOf(u32) ..];
-    @memcpy(known_block[36..40], &[_]u8{ 0xe6, 0x91, 0xc5, 0xc1 });
-
-    try std.testing.expectError(error.ArchiveFromEarlierVersion, codec.inspectAlloc(std.testing.allocator, &archive));
-    try std.testing.expectError(error.ArchiveFromEarlierVersion, block.verifyBlockChecksum(known_block));
-
-    known_block[block.header_len] ^= 1;
-    try std.testing.expectError(error.ChecksumMismatch, codec.inspectAlloc(std.testing.allocator, &archive));
-}
-
 test "[failure] - [.mzarc inspector]: rejects malformed encoded values" {
-    var mz = [_]f64{100.0};
-    var intensity = [_]f32{1.0};
-    const input = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
-        .{ .scan_id = 3, .rt_seconds = 2.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
-    };
-    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{
-        .block_size = 2,
-    });
-    defer std.testing.allocator.free(encoded);
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-
-    const block_offset = codec.header_len + input.len * @sizeOf(u32);
-    const scan_payload_offset = block_offset + block.header_len + 1 + @sizeOf(u64) + @sizeOf(u32);
-    try std.testing.expectEqual(@as(u8, 1), corrupted[block_offset + block.header_len]);
-    corrupted[scan_payload_offset] |= 0b1000_0000;
-    resealBlock(corrupted[block_offset..]);
-
-    try std.testing.expectError(
-        error.NonzeroPadding,
-        codec.inspectAlloc(std.testing.allocator, corrupted),
-    );
+    var archive = KNOWN_MZARC;
+    const known_block = archive[codec.header_len..];
+    // The upper two planes of the first m/z, as the zigzag form of an infinite f32.
+    known_block[block.header_len + 52] = 0x00;
+    known_block[block.header_len + 54] = 0xff;
+    resealBlock(known_block);
+    try std.testing.expectError(error.InvalidMz, codec.inspectAlloc(std.testing.allocator, &archive));
 }
 
 test "[failure] - [.mzarc reader]: rejects file counts before allocation" {
@@ -620,7 +611,7 @@ test "[failure] - [.mzarc reader]: rejects file counts before allocation" {
 
     const impossible_peaks = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(impossible_peaks);
-    std.mem.writeInt(u64, impossible_peaks[24..32], block.MAX_BLOCK_PEAKS + 1, .little);
+    std.mem.writeInt(u64, impossible_peaks[24..32], block.max_block_peaks + 1, .little);
     try std.testing.expectError(
         error.FileResourceLimit,
         codec.inspectAlloc(std.testing.failing_allocator, impossible_peaks),
@@ -677,7 +668,7 @@ test "[integration] - [.mzarc writer]: writes format 1.0 in both modes" {
     try std.testing.expect((lossy_insp.header.flags & codec.flag_lossless) == 0);
 }
 
-test "codec inspect rejects truncated order tables and truncated blocks" {
+test "codec inspect rejects a missing block and a truncated one" {
     var mz_ms2 = [_]f64{ 400.00000125, 401.00000375 };
     var intensity_ms2 = [_]f32{ 10.0, 11.0 };
     var mz_ms1 = [_]f64{100.00000125};
@@ -692,7 +683,7 @@ test "codec inspect rejects truncated order tables and truncated blocks" {
 
     try std.testing.expectError(
         error.UnexpectedEndOfStream,
-        codec.inspectAlloc(std.testing.allocator, encoded[0 .. codec.header_len + @sizeOf(u32) * input.len - 1]),
+        codec.inspectAlloc(std.testing.allocator, encoded[0..codec.header_len]),
     );
 
     try std.testing.expectError(
@@ -765,7 +756,7 @@ test "codec lossy synthetic corpus preserves order while bounding m/z and intens
     }
 }
 
-test "codec lossy pseudo-random corpus keeps order, bounds error, and reports packed intensity bytes" {
+test "codec lossy pseudo-random corpus keeps order, bounds error, and accounts for every byte" {
     var corpus = try makePseudoRandomCorpus(std.testing.allocator, 0x0dd_cafe, 193, 29);
     defer corpus.deinit();
 
@@ -775,8 +766,6 @@ test "codec lossy pseudo-random corpus keeps order, bounds error, and reports pa
     const inspection = try codec.inspectAlloc(std.testing.allocator, encoded);
     defer codec.freeInspection(std.testing.allocator, inspection);
     try expectByteBreakdownSums(inspection, encoded.len);
-    try std.testing.expect(inspection.byte_breakdown.intensity_metadata_bytes > 0);
-    try std.testing.expect(inspection.byte_breakdown.intensity_payload_bytes > 0);
 
     const decoded = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{});
     defer binary_reader.freeSpectra(std.testing.allocator, decoded);
@@ -837,7 +826,7 @@ test "[failure] - [codec block size]: rejects zero and values above the fixed li
     try std.testing.expectError(error.InvalidBlockSize, codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{ .block_size = 0 }));
     try std.testing.expectError(
         error.InvalidBlockSize,
-        codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{ .block_size = block.MAX_BLOCK_SPECTRA + 1 }),
+        codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &input, .{ .block_size = block.max_block_spectra + 1 }),
     );
 }
 
@@ -1002,66 +991,75 @@ test "[integration] - [lossless Dump V1]: preserves every accepted record byte" 
     try expectFileContents(output_path, dump);
 }
 
-test "[integration] - [.mzarc reader]: accepts archives without a global order table" {
-    var corpus = try makeSyntheticCorpus(std.testing.allocator, 24);
+test "[integration] - [codec file path]: puts each spectrum where its block says" {
+    var corpus = try makeSyntheticCorpus(std.testing.allocator, 200);
     defer corpus.deinit();
-    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, corpus.spectra, .{
-        .block_options = .{ .mode = .lossless },
-        .block_size = 3,
-    });
-    defer std.testing.allocator.free(encoded);
+    const ordered = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, corpus.spectra, .{});
+    defer std.testing.allocator.free(ordered);
 
-    const order_len = corpus.spectra.len * @sizeOf(u32);
-    const without_order = try std.testing.allocator.alloc(u8, encoded.len - order_len);
-    defer std.testing.allocator.free(without_order);
-    @memcpy(without_order[0..codec.header_len], encoded[0..codec.header_len]);
-    const flags = std.mem.readInt(u32, without_order[8..12], .little) & ~codec.flag_has_global_order;
-    std.mem.writeInt(u32, without_order[8..12], flags, .little);
-    @memcpy(without_order[codec.header_len..], encoded[codec.header_len + order_len ..]);
+    // An archive of the same spectra in blocks of 30, at places in no order. 77 and 200 share no
+    // factor, so each place is used once.
+    var archive: std.ArrayList(u8) = .empty;
+    defer archive.deinit(std.testing.allocator);
+    try archive.appendSlice(std.testing.allocator, ordered[0..codec.header_len]);
+    var encoder: block.Encoder = try .init(std.testing.allocator);
+    defer encoder.deinit();
+    const moved = try std.testing.allocator.alloc(binary_reader.RawSpectrum, corpus.spectra.len);
+    defer std.testing.allocator.free(moved);
+    var block_count: u32 = 0;
+    for ([_]u8{ 2, 1 }) |level| {
+        var spectra: [30]binary_reader.RawSpectrum = undefined;
+        var indices: [30]u32 = undefined;
+        var used: usize = 0;
+        for (corpus.spectra, 0..) |spectrum, i| {
+            if (spectrum.ms_level == level) {
+                indices[used] = @intCast((i * 77 + 5) % corpus.spectra.len);
+                spectra[used] = spectrum;
+                moved[indices[used]] = spectrum;
+                used += 1;
+            }
+            if (used == spectra.len or (used != 0 and i + 1 == corpus.spectra.len)) {
+                const encoded = try encoder.encode(spectra[0..used], indices[0..used], .{});
+                try archive.appendSlice(std.testing.allocator, encoded.bytes);
+                block_count += 1;
+                used = 0;
+            }
+        }
+    }
+    std.mem.writeInt(u32, archive.items[20..24], block_count, .little);
 
-    const expected_spectra = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, without_order, .{});
-    defer binary_reader.freeSpectra(std.testing.allocator, expected_spectra);
-    const expected_dump = try binary_reader.writeDumpAlloc(std.testing.allocator, expected_spectra);
-    defer std.testing.allocator.free(expected_dump);
+    const decoded = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, archive.items, .{});
+    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
+    try expectLosslessRoundTrip(moved, decoded);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzarc", .data = without_order });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzarc", .data = archive.items });
     const input_path = try tmpPath(std.testing.allocator, &tmp, "input.mzarc");
     defer std.testing.allocator.free(input_path);
     const output_path = try tmpPath(std.testing.allocator, &tmp, "output.bin");
     defer std.testing.allocator.free(output_path);
     try codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{});
-    const actual_dump = try codec.readFileAlloc(std.testing.io, output_path, std.testing.allocator);
-    defer std.testing.allocator.free(actual_dump);
-    try std.testing.expectEqualSlices(u8, expected_dump, actual_dump);
+    const expected = try binary_reader.writeDumpAlloc(std.testing.allocator, moved);
+    defer std.testing.allocator.free(expected);
+    try expectFileContents(output_path, expected);
 }
 
-test "[integration] - [codec file path]: places spectra by a scrambled order table" {
-    var corpus = try makeSyntheticCorpus(std.testing.allocator, 200);
+test "[integration] - [.mzarc writer]: fills blocks with small spectra up to the limit" {
+    var corpus = try makePseudoRandomCorpus(std.testing.allocator, 0x5eed_b10c, 3000, 4);
     defer corpus.deinit();
     const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, corpus.spectra, .{});
     defer std.testing.allocator.free(encoded);
-    // The reader accepts any permutation. 77 and 200 share no factor, so this one is complete.
-    for (0..corpus.spectra.len) |file_index| {
-        const original: u32 = @intCast((file_index * 77 + 5) % corpus.spectra.len);
-        std.mem.writeInt(u32, encoded[codec.header_len + file_index * @sizeOf(u32) ..][0..@sizeOf(u32)], original, .little);
-    }
+    const inspection = try codec.inspectAlloc(std.testing.allocator, encoded);
+    defer codec.freeInspection(std.testing.allocator, inspection);
+    // 1600 MS1 spectra, then 1400 MS2 spectra.
+    const sizes = [_]u16{ 1024, 576, 1024, 376 };
+    try std.testing.expectEqual(sizes.len, inspection.blocks.len);
+    for (sizes, inspection.blocks) |size, info| try std.testing.expectEqual(size, info.header.spectrum_count);
 
-    const spectra = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{});
-    defer binary_reader.freeSpectra(std.testing.allocator, spectra);
-    const expected = try binary_reader.writeDumpAlloc(std.testing.allocator, spectra);
-    defer std.testing.allocator.free(expected);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.mzarc", .data = encoded });
-    const input_path = try tmpPath(std.testing.allocator, &tmp, "input.mzarc");
-    defer std.testing.allocator.free(input_path);
-    const output_path = try tmpPath(std.testing.allocator, &tmp, "output.bin");
-    defer std.testing.allocator.free(output_path);
-    try codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{});
-    try expectFileContents(output_path, expected);
+    const decoded = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{});
+    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
+    try expectLosslessRoundTrip(corpus.spectra, decoded);
 }
 
 test "[integration] - [codec file path]: rejects hostile input and preserves destinations" {
@@ -1114,16 +1112,16 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
     try std.testing.expectError(error.ChecksumMismatch, codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{}));
     try expectFileContents(output_path, sentinel);
 
-    const invalid_order = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(invalid_order);
-    @memcpy(invalid_order[codec.header_len + @sizeOf(u32) ..][0..@sizeOf(u32)], invalid_order[codec.header_len..][0..@sizeOf(u32)]);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.bin", .data = invalid_order });
-    try std.testing.expectError(error.InvalidOrderTable, codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{}));
+    var wrong_place = KNOWN_MZARC;
+    wrong_place[codec.header_len + block.header_len + 1] = 1;
+    resealBlock(wrong_place[codec.header_len..]);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.bin", .data = &wrong_place });
+    try std.testing.expectError(error.InvalidSpectrumIndex, codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{}));
     try expectFileContents(output_path, sentinel);
 
     const bad_block = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(bad_block);
-    bad_block[codec.header_len + corpus.spectra.len * @sizeOf(u32) + 2] = 3;
+    bad_block[codec.header_len + 2] = 3;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.bin", .data = bad_block });
     try std.testing.expectError(error.UnsupportedMsLevel, codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{}));
     try expectFileContents(output_path, sentinel);
@@ -1137,8 +1135,6 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
     try expectFileContents(output_path, sentinel);
 
     var max_count_header = encoded[0..codec.header_len].*;
-    const max_count_flags = std.mem.readInt(u32, max_count_header[8..12], .little) & ~codec.flag_has_global_order;
-    std.mem.writeInt(u32, max_count_header[8..12], max_count_flags, .little);
     std.mem.writeInt(u32, max_count_header[16..20], codec.MAX_FILE_SPECTRA, .little);
     std.mem.writeInt(u32, max_count_header[20..24], codec.MAX_FILE_BLOCKS, .little);
     std.mem.writeInt(u64, max_count_header[24..32], 0, .little);
@@ -1157,10 +1153,9 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
     try std.testing.expectError(error.FileResourceLimit, codec.decodeToDumpFile(std.testing.io, std.testing.allocator, input_path, output_path, .{}));
     try expectFileContents(output_path, sentinel);
 
-    const block_offset = codec.header_len + corpus.spectra.len * @sizeOf(u32);
     const oversized_archive = try std.testing.allocator.dupe(u8, encoded);
     defer std.testing.allocator.free(oversized_archive);
-    std.mem.writeInt(u32, oversized_archive[block_offset + 4 ..][0..4], @intCast(block.MAX_BLOCK_PEAKS + 1), .little);
+    std.mem.writeInt(u32, oversized_archive[codec.header_len + 4 ..][0..4], @intCast(block.max_block_peaks + 1), .little);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.bin", .data = oversized_archive });
     try std.testing.expectError(
         error.BlockResourceLimit,
@@ -1170,12 +1165,12 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
 
     var oversized_dump_header: [28]u8 = @splat(0);
     oversized_dump_header[8] = 1;
-    std.mem.writeInt(u32, oversized_dump_header[20..24], @intCast(block.MAX_BLOCK_PEAKS + 1), .little);
+    std.mem.writeInt(u32, oversized_dump_header[20..24], @intCast(block.max_block_peaks + 1), .little);
     {
         const oversized_dump = try tmp.dir.createFile(std.testing.io, "input.bin", .{});
         defer oversized_dump.close(std.testing.io);
         try oversized_dump.writePositionalAll(std.testing.io, &oversized_dump_header, 0);
-        const dump_bytes = 28 + 12 * @as(u64, block.MAX_BLOCK_PEAKS + 1);
+        const dump_bytes = 28 + 12 * @as(u64, block.max_block_peaks + 1);
         try oversized_dump.setLength(std.testing.io, dump_bytes);
     }
     try std.testing.expectError(
@@ -1186,13 +1181,9 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
 
     const late_failure = try std.testing.allocator.dupe(u8, &KNOWN_MZARC);
     defer std.testing.allocator.free(late_failure);
-    const known_block_offset = codec.header_len + @sizeOf(u32);
-    const known_block = late_failure[known_block_offset..];
-    const breakdown = try block.inspectBlockByteBreakdown(known_block);
-    const mz_section_offset = known_block_offset + block.header_len + breakdown.scan_id_bytes +
-        breakdown.rt_bytes + breakdown.precursor_bytes + breakdown.peak_count_bytes;
-    const first_mz_offset = mz_section_offset + @sizeOf(u64) + @sizeOf(u32) + @sizeOf(u32) + 1;
-    std.mem.writeInt(u32, late_failure[first_mz_offset..][0..@sizeOf(u32)], @bitCast(@as(f32, -0.0)), .little);
+    const known_block = late_failure[codec.header_len..];
+    // The four planes of the first m/z, as the zigzag form of a negative zero.
+    for ([_]usize{ 48, 50, 52, 54 }) |at| known_block[block.header_len + at] = 0xff;
     resealBlock(known_block);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.bin", .data = late_failure });
     try std.testing.expectError(
@@ -1202,213 +1193,34 @@ test "[integration] - [codec file path]: rejects hostile input and preserves des
     try expectFileContents(output_path, sentinel);
 }
 
-test "[property] - [lossless m/z]: preserves non-f32 values bit for bit" {
-    var mz_buf: [1024]f64 = undefined;
-    var int_buf: [1024]f32 = undefined;
-    for (0..1024) |i| {
-        mz_buf[i] = 50.0 + @as(f64, @floatFromInt(i)) * (5950.0 / 1023.0) + 0.0000001 * @as(f64, @floatFromInt(i % 7));
-        int_buf[i] = @as(f32, @floatFromInt(10 * (i % 100 + 1)));
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try expectMzBits(&mz_buf, decoded[0].mz);
-}
-
-test "empirical error bounds: representative lossy m/z values stay within the nominal half-step" {
-    var mz_buf: [1024]f64 = undefined;
-    var int_buf: [1024]f32 = undefined;
-    for (0..1024) |i| {
-        mz_buf[i] = 50.0 + @as(f64, @floatFromInt(i)) * (5950.0 / 1023.0) + 0.0000001 * @as(f64, @floatFromInt(i % 7));
-        int_buf[i] = @as(f32, @floatFromInt(10 * (i % 100 + 1)));
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    const max_allowed_error = 0.5 / @as(f64, @floatFromInt(500_000));
-    var max_actual_error: f64 = 0.0;
-    for (mz_buf[0..], decoded[0].mz) |orig, got| {
-        const err = @abs(got - orig);
-        if (err > max_actual_error) max_actual_error = err;
-    }
-
-    if (max_actual_error > max_allowed_error) {
-        std.debug.print("lossy m/z max error {e:.2} > allowed {e:.2}\n", .{ max_actual_error, max_allowed_error });
-        return error.TestExpectedLessThan;
-    }
-}
-
-test "empirical error bounds: lossy intensity rel error ≤ exp(log_max/quant) - 1" {
-    // Sweep intensities from 1.0 to ~1e7 covering >7 decades of dynamic range.
-    var mz_buf: [512]f64 = undefined;
-    var int_buf: [512]f32 = undefined;
-    for (0..512) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(100 + i));
-        int_buf[i] = @floatCast(@exp(@as(f64, @floatFromInt(i)) * (16.0 / @as(f64, 512))));
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
+test "[property] - [lossy codec]: keeps m/z within half a step and intensities within one level" {
+    // Intensities sweep more than seven decades from 1.0, then alternate between extremes.
     const quant_factor: u16 = 16384;
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = quant_factor });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    // Compute theoretical max relative error.
-    // The quantization step in log space: Δ = log_max / quant_levels.
-    // max_rel_error ≤ exp(Δ) - 1.
-    var intensity_log_scale: f32 = 0.0;
-    for (int_buf[0..]) |v| {
-        const lm = quantize.intensityLogMax(&[_]f32{v});
-        if (lm > intensity_log_scale) intensity_log_scale = lm;
+    var mz: [1024]f64 = undefined;
+    var intensity: [1024]f32 = undefined;
+    for (&mz, &intensity, 0..) |*m, *v, i| {
+        const x: f64 = @floatFromInt(i);
+        m.* = 50.0 + x * (5950.0 / 1023.0) + 0.0000001 * @as(f64, @floatFromInt(i % 7));
+        v.* = if (i < 512) @floatCast(@exp(x * (16.0 / 512.0))) else if (i % 2 == 0) 2.0 else @floatCast(@exp(@as(f64, @floatFromInt(14 + i % 5))));
     }
-    const delta = @as(f64, intensity_log_scale) / @as(f64, @floatFromInt(quant_factor));
-    const max_allowed_rel_error = std.math.exp(delta) - 1.0;
-
-    var max_actual_rel_error: f64 = 0.0;
-    for (int_buf[0..], decoded[0].intensity) |orig, got| {
-        if (orig == 0.0) continue;
-        const rel_err = @abs(@as(f64, got) - @as(f64, orig)) / @as(f64, orig);
-        if (rel_err > max_actual_rel_error) max_actual_rel_error = rel_err;
-    }
-
-    if (max_actual_rel_error > max_allowed_rel_error * 1.01) {
-        std.debug.print("lossy intensity max rel error {e:.2} > allowed {e:.2} (delta={e:.2})\n", .{ max_actual_rel_error, max_allowed_rel_error, delta });
-        return error.TestExpectedLessThan;
-    }
-}
-
-test "f32 bit-cast path produces exactly zero m/z error" {
-    // Values that are exactly representable as f32 must round-trip with zero error.
-    var mz_buf: [100]f64 = undefined;
-    var int_buf: [100]f32 = undefined;
-    for (0..100) |i| {
-        mz_buf[i] = @as(f64, @as(f32, @floatFromInt(100 + i)));
-        int_buf[i] = @floatFromInt(i);
-    }
-
     const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz, .intensity = &intensity },
+        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz[0..1], .intensity = intensity[0..1] },
     };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
+    const encoded = try codec.encodeFileAlloc(std.testing.io, std.testing.allocator, &spectra, .{ .block_options = .{ .mode = .lossy, .intensity_quant = quant_factor } });
     defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_lossless_mz_f32) != 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
+    const decoded = try codec.decodeFileAlloc(std.testing.io, std.testing.allocator, encoded, .{});
     defer binary_reader.freeSpectra(std.testing.allocator, decoded);
 
-    for (mz_buf[0..], decoded[0].mz) |orig, got| {
-        try std.testing.expectEqual(orig, got);
+    for (spectra, decoded) |before, after| {
+        for (before.mz, after.mz) |x, y| try std.testing.expect(@abs(x - y) <= 0.5 / 500_000.0);
+        // A level is this far from the next in log1p, so half of it bounds the error.
+        const step = @as(f64, quantize.intensityLogMax(before.intensity)) / @as(f64, quant_factor);
+        for (before.intensity, after.intensity) |x, y| {
+            const relative = @abs(@as(f64, y) - x) / x;
+            try std.testing.expect(relative <= 1.01 * (std.math.exp(step) - 1.0));
+        }
     }
-}
-
-test "[integration] - [lossless m/z]: uses exact f64 layout for non-f32 values" {
-    var mz_buf: [50]f64 = undefined;
-    var int_buf: [50]f32 = undefined;
-    for (0..50) |i| {
-        mz_buf[i] = 100.0 + @as(f64, @floatFromInt(i)) * 123.4567890123456789;
-        int_buf[i] = @floatFromInt(i);
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_lossless_mz_f32) == 0);
-    try std.testing.expect((header.flags & block.flag_lossless_mz_f64) != 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try expectMzBits(&mz_buf, decoded[0].mz);
-}
-
-test "lossy intensity extremes stay within error bound" {
-    var mz_buf: [100]f64 = undefined;
-    var int_buf: [100]f32 = undefined;
-    for (0..100) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(200 + i));
-        // Alternating near-zero and near-max intensities to stress error bounds.
-        int_buf[i] = if (i % 2 == 0) @as(f32, @floatCast(2.0)) else @as(f32, @floatCast(@exp(@as(f32, @floatFromInt(14 + (i % 5))))));
-    }
-
-    const quant_factor: u16 = 16384;
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = quant_factor });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    var log_max: f32 = 0.0;
-    for (int_buf[0..]) |v| {
-        const lm = quantize.intensityLogMax(&[_]f32{v});
-        if (lm > log_max) log_max = lm;
-    }
-    const delta = @as(f64, log_max) / @as(f64, @floatFromInt(quant_factor));
-    const max_allowed = std.math.exp(delta) - 1.0;
-
-    var max_actual: f64 = 0.0;
-    for (int_buf[0..], decoded[0].intensity) |orig, got| {
-        if (orig == 0.0) continue;
-        const rel = @abs(@as(f64, got) - @as(f64, orig)) / @as(f64, orig);
-        if (rel > max_actual) max_actual = rel;
-    }
-
-    try std.testing.expect(max_actual <= max_allowed * 1.01);
-}
-
-test "lossy unit intensity has bounded relative error" {
-    var mz_buf = [_]f64{500.0};
-    var int_buf = [_]f32{1.0};
-
-    const quant_factor: u16 = 16384;
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = quant_factor });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    const rel_err = @abs(@as(f64, decoded[0].intensity[0]) - @as(f64, 1.0)) / 1.0;
-    const log1p_val = std.math.log1p(@as(f64, 1.0));
-    const delta = log1p_val / @as(f64, @floatFromInt(quant_factor));
-    const max_allowed = std.math.exp(delta) - 1.0;
-
-    try std.testing.expect(rel_err <= max_allowed * 1.01);
 }
 
 test "[edge] - [.mzarc writer]: emits a valid empty archive" {
@@ -1455,10 +1267,12 @@ fn expectFileInspectionMatches(tmp: *std.testing.TmpDir, bytes: []const u8) !voi
         try std.testing.expectEqual(info.header.ms_level, row.ms_level);
         try std.testing.expectEqual(info.header.spectrum_count, row.spectrum_count);
         try std.testing.expectEqual(info.header.total_peaks, row.total_peaks);
-        try std.testing.expectEqual(info.header.mz_bit_width, row.mz_bit_width);
-        try std.testing.expectEqual(info.header.intensity_bit_width, row.intensity_bit_width);
-        try std.testing.expectEqual(info.byte_breakdown.mz_payload_bytes, row.mz_payload_bytes);
-        try std.testing.expectEqual(info.byte_breakdown.intensity_payload_bytes, row.intensity_payload_bytes);
+        try std.testing.expectEqual(info.header.mz_values, row.mz_values);
+        try std.testing.expectEqual(info.header.mz_transform, row.mz_transform);
+        try std.testing.expectEqual(info.header.intensity_values, row.intensity_values);
+        try std.testing.expectEqual(info.header.intensity_transform, row.intensity_transform);
+        try std.testing.expectEqual(info.parts.mz, row.mz_bytes);
+        try std.testing.expectEqual(info.parts.intensity, row.intensity_bytes);
     }
 }
 

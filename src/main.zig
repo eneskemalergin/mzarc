@@ -23,7 +23,7 @@ const usage =
     "Usage:\n" ++
     "  mzarc dump <input.mzML> -o <output.bin>\n" ++
     "  mzarc dump-inspect <input.bin>\n" ++
-    "  mzarc encode <input.bin> -o <output.mzarc> [--lossy] [--intensity-quant <levels>] [--mz-rans-min-gain <pct>] [--intensity-rans-min-gain <pct>] [--verbose-blocks] [--verbose-timing]\n" ++
+    "  mzarc encode <input.bin> -o <output.mzarc> [--lossy] [--intensity-quant <levels>] [--verbose-blocks] [--verbose-timing]\n" ++
     "  mzarc encode <input.mzML> -o <output.mzarc> [--lossy]\n" ++
     "  mzarc decode <input.mzarc> -o <output.bin|output.mzML> [--verbose-timing]\n" ++
     "  mzarc inspect <input.mzarc> [--json] [--blocks]\n" ++
@@ -40,7 +40,7 @@ fn commandDumpInspect(io: std.Io, allocator: std.mem.Allocator, path: []const u8
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var read_buffer: [64 * 1024]u8 = undefined;
-    var records = binary_reader.RecordReader.init(io, file, &read_buffer, block.MAX_BLOCK_PEAKS);
+    var records = binary_reader.RecordReader.init(io, file, &read_buffer, block.max_block_peaks);
     defer records.deinit(allocator);
 
     var total_peaks: u64 = 0;
@@ -89,15 +89,14 @@ fn commandDumpInspect(io: std.Io, allocator: std.mem.Allocator, path: []const u8
 }
 
 /// An option a command can read after its input path.
-const Option = enum { output, lossy, intensity_quant, mz_rans_min_gain, intensity_rans_min_gain, verbose_blocks, verbose_timing, json, blocks };
+const Option = enum { output, lossy, intensity_quant, verbose_blocks, verbose_timing, json, blocks };
 
 fn optionNamed(arg: []const u8) ?Option {
     const names = [_]struct { []const u8, Option }{
-        .{ "-o", .output },                           .{ "--output", .output },
-        .{ "--lossy", .lossy },                       .{ "--intensity-quant", .intensity_quant },
-        .{ "--mz-rans-min-gain", .mz_rans_min_gain }, .{ "--intensity-rans-min-gain", .intensity_rans_min_gain },
-        .{ "--verbose-blocks", .verbose_blocks },     .{ "--verbose-timing", .verbose_timing },
-        .{ "--json", .json },                         .{ "--blocks", .blocks },
+        .{ "-o", .output },                       .{ "--output", .output },
+        .{ "--lossy", .lossy },                   .{ "--intensity-quant", .intensity_quant },
+        .{ "--verbose-blocks", .verbose_blocks }, .{ "--verbose-timing", .verbose_timing },
+        .{ "--json", .json },                     .{ "--blocks", .blocks },
     };
     for (names) |entry| if (std.mem.eql(u8, arg, entry[0])) return entry[1];
     return null;
@@ -107,8 +106,6 @@ const Options = struct {
     output: ?[]const u8 = null,
     lossy: bool = false,
     intensity_quant: ?u16 = null,
-    mz_rans_min_gain: ?u8 = null,
-    intensity_rans_min_gain: ?u8 = null,
     verbose_blocks: bool = false,
     verbose_timing: bool = false,
     json: bool = false,
@@ -134,15 +131,13 @@ fn parseOptions(rest: []const [:0]const u8, accepted: []const Option, context: [
         if (seen.contains(option)) return refuse("{s} is given more than once", .{arg});
         seen.insert(option);
         switch (option) {
-            .output, .intensity_quant, .mz_rans_min_gain, .intensity_rans_min_gain => {
+            .output, .intensity_quant => {
                 index += 1;
                 if (index == rest.len) return refuse("{s} needs a value", .{arg});
                 const value = rest[index];
                 switch (option) {
                     .output => options.output = value,
                     .intensity_quant => options.intensity_quant = try std.fmt.parseInt(u16, value, 10),
-                    .mz_rans_min_gain => options.mz_rans_min_gain = try std.fmt.parseInt(u8, value, 10),
-                    .intensity_rans_min_gain => options.intensity_rans_min_gain = try std.fmt.parseInt(u8, value, 10),
                     else => unreachable,
                 }
             },
@@ -192,7 +187,7 @@ fn commandEncode(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]con
         try requireDistinctOutput(io, input_path, output_path);
         return encodeSourceDocument(io, allocator, input_path, output_path, options.lossy);
     }
-    const options = try parseOptions(args[3..], &.{ .output, .lossy, .intensity_quant, .mz_rans_min_gain, .intensity_rans_min_gain, .verbose_blocks, .verbose_timing }, "this command");
+    const options = try parseOptions(args[3..], &.{ .output, .lossy, .intensity_quant, .verbose_blocks, .verbose_timing }, "this command");
     const output_path = try requireOutput(options);
     if (options.intensity_quant != null and !options.lossy) return refuse("--intensity-quant applies only with --lossy", .{});
     try requireDistinctOutput(io, input_path, output_path);
@@ -201,10 +196,8 @@ fn commandEncode(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]con
         .block_options = .{
             .mode = if (options.lossy) .lossy else .lossless,
             .intensity_quant = options.intensity_quant orelse DEFAULT_ENCODE_OPTIONS.intensity_quant,
-            .mz_rans_min_gain_percent = options.mz_rans_min_gain orelse DEFAULT_ENCODE_OPTIONS.mz_rans_min_gain_percent,
-            .intensity_rans_min_gain_percent = options.intensity_rans_min_gain orelse DEFAULT_ENCODE_OPTIONS.intensity_rans_min_gain_percent,
-            .verbose_blocks = options.verbose_blocks,
         },
+        .verbose_blocks = options.verbose_blocks,
         .verbose_timing = options.verbose_timing,
     });
 
@@ -273,19 +266,23 @@ fn printInspectionJson(io: std.Io, path: []const u8, inspection: codec.Summary) 
 }
 
 fn printBlockTable(out: *std.Io.Writer, rows: []const codec.BlockRow) !void {
-    try out.print("{s:>6}  {s:>5}  {s:>6}  {s:>8}  {s:>6}  {s:>9}  {s:>9}  {s:>9}\n", .{
-        "idx", "level", "nspec", "npeaks", "mz_bw", "int_bw", "mz_bytes", "int_bytes",
+    try out.print("{s:>6}  {s:>5}  {s:>6}  {s:>8}  {s:>9}  {s:>9}  {s:<20}  {s}\n", .{
+        "idx", "level", "nspec", "npeaks", "mz_bytes", "int_bytes", "mz", "intensity",
     });
     for (rows, 0..) |row, idx| {
-        try out.print("{:>6}  {:>5}  {:>6}  {:>8}  {:>6}  {:>9}  {:>9}  {:>9}\n", .{
+        // The longest names are "f32_bits" and "differences".
+        var mz_buffer: [20]u8 = undefined;
+        const mz = std.fmt.bufPrint(&mz_buffer, "{s}/{s}", .{ @tagName(row.mz_values), @tagName(row.mz_transform) }) catch unreachable;
+        try out.print("{:>6}  {:>5}  {:>6}  {:>8}  {:>9}  {:>9}  {s:<20}  {s}/{s}\n", .{
             idx,
             row.ms_level,
             row.spectrum_count,
             row.total_peaks,
-            row.mz_bit_width,
-            row.intensity_bit_width,
-            row.mz_payload_bytes,
-            row.intensity_payload_bytes,
+            row.mz_bytes,
+            row.intensity_bytes,
+            mz,
+            @tagName(row.intensity_values),
+            @tagName(row.intensity_transform),
         });
     }
 }
@@ -461,10 +458,9 @@ fn lossyMzErrorLimit(mz: f64) f64 {
     return LOSSY_MZ_HALF_STEP_DA + 4.0 * std.math.floatEps(f64) * (mz + LOSSY_MZ_HALF_STEP_DA);
 }
 
-/// The lossy comparison, fed one spectrum pair at a time.
+/// The lossy comparison, fed one spectrum pair at a time. Lossy archives keep some values exact,
+/// so a bit-identical one always passes.
 const LossyCheck = struct {
-    /// mzML lossy archives keep some arrays exact, so a bit-identical peak value also passes.
-    exact_allowed: bool,
     index: usize = 0,
     metadata_fail: ?usize = null,
     peak_count_mismatch: bool = false,
@@ -493,8 +489,7 @@ const LossyCheck = struct {
     }
 
     fn addPeak(self: *LossyCheck, om: f64, dm: f64, oi: f32, di: f32) void {
-        const mz_exact = self.exact_allowed and @as(u64, @bitCast(om)) == @as(u64, @bitCast(dm));
-        if (!mz_exact) {
+        if (@as(u64, @bitCast(om)) != @as(u64, @bitCast(dm))) {
             if (!std.math.isFinite(dm) or dm < 0.0) {
                 self.numeric_domain_mismatch = true;
                 return;
@@ -510,7 +505,7 @@ const LossyCheck = struct {
             if (mz_error > lossyMzErrorLimit(om)) self.mz_over_limit = true;
         }
 
-        if (self.exact_allowed and @as(u32, @bitCast(oi)) == @as(u32, @bitCast(di))) return;
+        if (@as(u32, @bitCast(oi)) == @as(u32, @bitCast(di))) return;
         if (!std.math.isFinite(oi) or !std.math.isFinite(di)) {
             self.numeric_domain_mismatch = true;
             return;
@@ -609,17 +604,17 @@ fn commandValidate(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]c
     const cwd = std.Io.Dir.cwd();
     const orig_file = try cwd.openFile(io, orig_path, .{});
     defer orig_file.close(io);
-    const orig_count = try binary_reader.countRecords(io, orig_file, codec.MAX_FILE_SPECTRA, block.MAX_BLOCK_PEAKS);
+    const orig_count = try binary_reader.countRecords(io, orig_file, codec.MAX_FILE_SPECTRA, block.max_block_peaks);
     const dec_file = try cwd.openFile(io, dec_path, .{});
     defer dec_file.close(io);
-    const dec_count = try binary_reader.countRecords(io, dec_file, codec.MAX_FILE_SPECTRA, block.MAX_BLOCK_PEAKS);
+    const dec_count = try binary_reader.countRecords(io, dec_file, codec.MAX_FILE_SPECTRA, block.max_block_peaks);
     if (!checkSpectrumCount(io, orig_count, dec_count, true)) return error.ValidationFailed;
 
     var orig_buffer: [64 * 1024]u8 = undefined;
-    var orig = binary_reader.RecordReader.init(io, orig_file, &orig_buffer, block.MAX_BLOCK_PEAKS);
+    var orig = binary_reader.RecordReader.init(io, orig_file, &orig_buffer, block.max_block_peaks);
     defer orig.deinit(allocator);
     var dec_buffer: [64 * 1024]u8 = undefined;
-    var dec = binary_reader.RecordReader.init(io, dec_file, &dec_buffer, block.MAX_BLOCK_PEAKS);
+    var dec = binary_reader.RecordReader.init(io, dec_file, &dec_buffer, block.max_block_peaks);
     defer dec.deinit(allocator);
 
     const all_pass = if (lossless_mode) blk: {
@@ -628,7 +623,7 @@ fn commandValidate(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]c
         check.print(io);
         break :blk check.passed();
     } else blk: {
-        var check: LossyCheck = .{ .exact_allowed = mzml_lossy_mode };
+        var check: LossyCheck = .{};
         try compareRecords(allocator, &orig, &dec, &check);
         break :blk check.report(io, intensity_quant);
     };

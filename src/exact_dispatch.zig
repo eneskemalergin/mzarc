@@ -79,8 +79,6 @@ fn cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32 } {
 // --- Tests ---
 
 test {
-    _ = @import("exact_rans.zig");
-    _ = @import("exact_rans_simd.zig");
     _ = @import("exact_numbers.zig");
     _ = @import("exact_text.zig");
     _ = @import("exact_arrays.zig");

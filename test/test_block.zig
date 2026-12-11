@@ -1,1359 +1,1039 @@
-//! Block codec round trips, malformed inputs, and allocation cleanup.
+//! Block codec: column layouts, fidelity in both modes, and rejection of damaged blocks.
 
 const std = @import("std");
 const binary_reader = @import("binary_reader");
 const block = @import("block");
 const crc32 = @import("crc32");
+const quantize = @import("quantize");
 
-fn expectIntensityBits(expected: []const f32, actual: []const f32) !void {
-    try std.testing.expectEqual(expected.len, actual.len);
-    for (expected, actual) |expected_value, actual_value| {
-        try std.testing.expectEqual(
-            @as(u32, @bitCast(expected_value)),
-            @as(u32, @bitCast(actual_value)),
-        );
+const Allocator = std.mem.Allocator;
+const RawSpectrum = binary_reader.RawSpectrum;
+const gpa = std.testing.allocator;
+
+/// Where the spectra of every test block stand in their dump.
+const places = blk: {
+    @setEvalBranchQuota(2 * block.max_block_spectra + 100);
+    var list: [block.max_block_spectra + 1]u32 = undefined;
+    for (&list, 0..) |*place, i| place.* = @intCast(5 + 3 * i + i / 7);
+    break :blk list;
+};
+
+/// Encodes one block with a fresh encoder. The caller frees the bytes.
+fn encodeBlock(allocator: Allocator, spectra: []const RawSpectrum, options: block.EncodeOptions) ![]u8 {
+    var encoder: block.Encoder = try .init(allocator);
+    defer encoder.deinit();
+    return allocator.dupe(u8, (try encoder.encode(spectra, places[0..spectra.len], options)).bytes);
+}
+
+fn expectBits(comptime T: type, expected: []const T, actual: []const T) !void {
+    const Bits = std.meta.Int(.unsigned, @bitSizeOf(T));
+    try std.testing.expectEqualSlices(Bits, @ptrCast(expected), @ptrCast(actual));
+}
+
+/// Compares a decoded block with what its header says it holds: the input's own bits, or the
+/// documented lossy transform of them.
+fn expectDecoded(spectra: []const RawSpectrum, decoded: block.DecodedBlock) !void {
+    const header = decoded.header;
+    const columns = decoded.columns;
+    var log_max: f32 = 0;
+    for (spectra) |s| log_max = @max(log_max, quantize.intensityLogMax(s.intensity));
+    try std.testing.expectEqual(spectra.len, columns.peak_counts.len);
+    var at: usize = 0;
+    for (spectra, 0..) |s, i| {
+        try std.testing.expectEqual(places[i], columns.indices[i]);
+        try std.testing.expectEqual(s.scan_id, columns.scan_ids[i]);
+        try expectBits(f32, &.{s.rt_seconds}, columns.rt_seconds[i..][0..1]);
+        try expectBits(f64, &.{s.precursor_mz}, columns.precursor_mz[i..][0..1]);
+        try std.testing.expectEqual(s.mz.len, columns.peak_counts[i]);
+        const mz = columns.mz[at..][0..s.mz.len];
+        const intensity = columns.intensity[at..][0..s.mz.len];
+        at += s.mz.len;
+        if (header.mz_values == .codes) {
+            for (s.mz, mz) |before, after| {
+                const code = try quantize.quantizeMzValue(before, header.mz_scale_factor);
+                try expectBits(f64, &.{try quantize.dequantizeMzValue(code, header.mz_scale_factor)}, &.{after});
+            }
+        } else try expectBits(f64, s.mz, mz);
+        if (header.intensity_values == .levels) {
+            for (s.intensity, intensity) |before, after| {
+                const level = try quantize.quantizeIntensityValueScaled(before, header.intensity_quant, log_max);
+                try expectBits(f32, &.{try quantize.dequantizeIntensityValueScaled(level, header.intensity_quant, log_max)}, &.{after});
+            }
+        } else try expectBits(f32, s.intensity, intensity);
+    }
+    try std.testing.expectEqual(at, columns.mz.len);
+    try std.testing.expectEqual(at, columns.intensity.len);
+}
+
+fn expectRoundTrip(spectra: []const RawSpectrum, options: block.EncodeOptions) !block.BlockHeader {
+    const bytes = try encodeBlock(gpa, spectra, options);
+    defer gpa.free(bytes);
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    const decoded = try decoder.decode(bytes);
+    try expectDecoded(spectra, decoded);
+    return decoded.header;
+}
+
+/// Stores the payload length and the checksum an edited block needs.
+fn reseal(bytes: []u8) void {
+    std.mem.writeInt(u32, bytes[28..32], @intCast(bytes.len - block.header_len), .little);
+    const checksum = crc32.update(crc32.hash(bytes[0..36]), bytes[block.header_len..]);
+    std.mem.writeInt(u32, bytes[36..40], checksum, .little);
+}
+
+fn expectRefused(expected: anyerror, bytes: []const u8) !void {
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    try std.testing.expectError(expected, decoder.decode(bytes));
+}
+
+// --- Spectra of every acquisition shape ---
+
+const Shape = enum { frequency, time, shared_grid, centroid_f32, centroid_f64, unusual };
+
+/// A calibrated instrument axis, computed the way a converter does, without the codec's help.
+const Axis = struct {
+    shape: Shape,
+    b: f64,
+
+    fn mz(self: Axis, bin: u32) f64 {
+        const n: f64 = @floatFromInt(bin);
+        if (self.shape == .frequency) {
+            const t = 0.1 + self.b * n;
+            const y = 1.0 / (t * t);
+            return y - 2.3e-9 * y * y;
+        }
+        const t = 9.5 + self.b * n;
+        const y = t * t;
+        const v = y + 1.7e-8 * y * y;
+        return if (self.shape == .shared_grid) @as(f64, @as(f32, @floatCast(v))) else v;
+    }
+};
+
+fn appendProfile(a: Allocator, r: std.Random, axis: Axis, peaks: usize, mz: *std.ArrayList(f64), intensity: *std.ArrayList(f32)) !void {
+    const padding: usize = if (axis.shape == .frequency) 4 else 1;
+    const end: u32 = if (axis.shape == .frequency) 780_000 else 150_000;
+    var bin = r.uintLessThan(u32, 400);
+    while (mz.items.len < peaks and bin < end) {
+        const inside = r.intRangeAtMost(usize, 1, 12);
+        const top = @exp(r.float(f32) * 12.0);
+        // Some instruments shift every run by an amount of its own.
+        const shift: f64 = if (axis.shape == .frequency and r.boolean()) 1e-5 * r.float(f64) else 0;
+        for (0..inside + 2 * padding) |i| {
+            try mz.append(a, axis.mz(bin) + shift);
+            bin += 1;
+            const off = (@as(f32, @floatFromInt(i)) - @as(f32, @floatFromInt(padding)) - @as(f32, @floatFromInt(inside)) / 2.0) / 2.5;
+            const height = top * @exp(-off * off) * (0.9 + 0.2 * r.float(f32)) + 1.0;
+            const is_zero = i < padding or i >= padding + inside;
+            try intensity.append(a, if (is_zero) 0 else if (axis.shape == .frequency) height else @round(height));
+        }
+        if (r.uintLessThan(u32, 8) != 0) bin += r.uintLessThan(u32, if (axis.shape == .frequency) 4000 else 60);
     }
 }
 
-fn losslessIntensityAllocationRoundTrip(allocator: std.mem.Allocator) !void {
-    var mz_a = [_]f64{ 100.0, 101.0, 102.0 };
-    var intensity_a = [_]f32{
-        @bitCast(@as(u32, 0x0000_0001)),
-        @bitCast(@as(u32, 0x8000_0000)),
-        @bitCast(@as(u32, 0x7fc0_1234)),
-    };
-    var mz_b = [_]f64{ 200.0, 201.0 };
-    var intensity_b = [_]f32{
-        @bitCast(@as(u32, 0x7f80_0000)),
-        @bitCast(@as(u32, 0xff80_0000)),
-    };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz_a, .intensity = &intensity_a },
-        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 501.0, .mz = &mz_b, .intensity = &intensity_b },
-    };
-
-    const encoded = try block.encodeBlock(allocator, &spectra, .{ .mode = .lossless });
-    defer allocator.free(encoded);
-    const decoded = try block.decodeBlock(allocator, encoded);
-    defer binary_reader.freeSpectra(allocator, decoded);
-    try expectIntensityBits(&intensity_a, decoded[0].intensity);
-    try expectIntensityBits(&intensity_b, decoded[1].intensity);
-}
-
-fn intensitySectionOffset(encoded: []const u8) !usize {
-    const bytes = try block.inspectBlockByteBreakdown(encoded);
-    return block.header_len + bytes.scan_id_bytes + bytes.rt_bytes +
-        bytes.precursor_bytes + bytes.peak_count_bytes +
-        bytes.mz_metadata_bytes + bytes.mz_payload_bytes;
-}
-
-/// Stores the checksum an edited block needs: over the header before it, then the payload.
-fn resealBlock(encoded: []u8) void {
-    var checksum: std.hash.crc.Crc32 = .init();
-    checksum.update(encoded[0..36]);
-    checksum.update(encoded[block.header_len..]);
-    std.mem.writeInt(u32, encoded[36..40], checksum.final(), .little);
-}
-
-fn validLosslessHeader() block.BlockHeader {
+fn makeSpectrum(a: Allocator, r: std.Random, shape: Shape, index: usize, peaks: usize) !RawSpectrum {
+    var mz: std.ArrayList(f64) = .empty;
+    var intensity: std.ArrayList(f32) = .empty;
+    switch (shape) {
+        .frequency => try appendProfile(a, r, .{ .shape = shape, .b = -9.4425e-8 * (1.0 + 1e-6 * r.float(f64)) }, peaks, &mz, &intensity),
+        .time, .shared_grid => try appendProfile(a, r, .{ .shape = shape, .b = 2.1e-4 }, peaks, &mz, &intensity),
+        .centroid_f32, .centroid_f64 => {
+            var v: f64 = 100.0;
+            for (0..peaks) |_| {
+                v -= @log(1.0 - r.float(f64)) * 1500.0 / @as(f64, @floatFromInt(peaks));
+                try mz.append(a, if (shape == .centroid_f32) @as(f64, @as(f32, @floatCast(v))) else v);
+                const height = @exp(r.floatNorm(f32) * 2.0 + 8.0);
+                try intensity.append(a, if (shape == .centroid_f32) height else @round(height));
+            }
+        },
+        .unusual => {
+            const count = ([_]usize{ 0, 1, 2, 3, 7, 8, 9, 63, 64, 65, 200 })[r.uintLessThan(usize, 11)];
+            const kind = r.uintLessThan(u32, 5);
+            var v: f64 = if (r.boolean()) 0 else r.float(f64) * 1000.0;
+            for (0..count) |_| {
+                switch (kind) {
+                    0 => {},
+                    1 => v = v * (1.0 + 3.0 * r.float(f64)) + 1e-300,
+                    2 => v = @bitCast(@as(u64, @bitCast(v)) + r.uintLessThan(u64, 3)),
+                    3 => v += if (r.uintLessThan(u32, 20) == 0) 1e5 else 0.0001,
+                    else => v += @floatFromInt(r.uintLessThan(u32, 3)),
+                }
+                try mz.append(a, @min(v, 1e308));
+                try intensity.append(a, switch (r.uintLessThan(u32, 5)) {
+                    0, 1 => 0,
+                    2 => 1,
+                    3 => 1000.0 * r.float(f32),
+                    else => 1e30,
+                });
+            }
+        },
+    }
     return .{
-        .spectrum_count = 1,
+        // Neither ids nor times need to rise.
+        .scan_id = @intCast(index *% 3 +% r.uintLessThan(u32, 9)),
+        .rt_seconds = 0.4 * @as(f32, @floatFromInt(index)) - r.float(f32),
+        .ms_level = 1,
+        .precursor_mz = if (r.boolean()) 0 else 400.0 + 800.0 * r.float(f64),
+        .mz = mz.items,
+        .intensity = intensity.items,
+    };
+}
+
+fn makeBlock(a: Allocator, r: std.Random, shape: Shape) ![]RawSpectrum {
+    const count = r.intRangeAtMost(usize, 1, 12);
+    const peaks = r.intRangeAtMost(usize, 1, 3000 / count);
+    const spectra = try a.alloc(RawSpectrum, count);
+    for (spectra, 0..) |*s, i| {
+        s.* = try makeSpectrum(a, r, if (r.uintLessThan(u32, 40) == 0) .unusual else shape, i, peaks);
+    }
+    return spectra;
+}
+
+test "[property] - [block codec]: gives back every shape of spectra in both modes" {
+    var prng = std.Random.DefaultPrng.init(0x6d7a_6172_6330);
+    const r = prng.random();
+    var encoder: block.Encoder = try .init(gpa);
+    defer encoder.deinit();
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    var mz_layouts: std.EnumArray(block.MzValues, std.EnumSet(block.MzTransform)) = .initFill(.initEmpty());
+    var intensity_layouts: std.EnumArray(block.IntensityValues, std.EnumSet(block.IntensityTransform)) = .initFill(.initEmpty());
+
+    for (0..96) |round| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const spectra = try makeBlock(arena.allocator(), r, std.enums.values(Shape)[round % std.enums.values(Shape).len]);
+        errdefer std.debug.print("round {d}\n", .{round});
+        for ([_]block.Mode{ .lossless, .lossy }) |mode| {
+            const encoded = try encoder.encode(spectra, places[0..spectra.len], .{ .mode = mode });
+            const header = encoded.header;
+            if (mode == .lossless) try std.testing.expect(header.isExact());
+            const decoded = try decoder.decode(encoded.bytes);
+            try expectDecoded(spectra, decoded);
+
+            try std.testing.expectEqual(header, decoded.header);
+            try std.testing.expectEqual(encoded.parts, decoded.parts);
+            const parts = encoded.parts;
+            try std.testing.expectEqual(encoded.bytes.len, block.header_len + parts.spectra + parts.intensity + parts.mz);
+            const alone = try decoder.decodeSpectra(encoded.bytes);
+            for (spectra, alone.peak_counts, alone.indices, 0..) |s, n, index, i| {
+                try std.testing.expectEqual(s.mz.len, n);
+                try std.testing.expectEqual(places[i], index);
+            }
+            mz_layouts.getPtr(header.mz_values).insert(header.mz_transform);
+            intensity_layouts.getPtr(header.intensity_values).insert(header.intensity_transform);
+
+            // What an encoder wrote before leaves no trace.
+            if (round % 12 != 0) continue;
+            const again = try encodeBlock(gpa, spectra, .{ .mode = mode });
+            defer gpa.free(again);
+            try std.testing.expectEqualSlices(u8, again, encoded.bytes);
+        }
+    }
+
+    try std.testing.expectEqual(2, mz_layouts.get(.f32_bits).count());
+    try std.testing.expectEqual(3, mz_layouts.get(.f64_bits).count());
+    try std.testing.expectEqual(3, mz_layouts.get(.codes).count());
+    try std.testing.expect(intensity_layouts.get(.f32_bits).contains(.line) and intensity_layouts.get(.f32_bits).contains(.none));
+    try std.testing.expect(intensity_layouts.get(.integers).contains(.line));
+    try std.testing.expect(intensity_layouts.get(.levels).contains(.line) and intensity_layouts.get(.levels).contains(.none));
+}
+
+test "[property] - [damaged block]: is refused or gives ordered peaks when its checksum is mended" {
+    var prng = std.Random.DefaultPrng.init(0x6d7a_6172_6331);
+    const r = prng.random();
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    var refused: usize = 0;
+
+    for (0..36) |round| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const spectra = try makeBlock(arena.allocator(), r, std.enums.values(Shape)[round % std.enums.values(Shape).len]);
+        const whole = try encodeBlock(gpa, spectra, .{ .mode = if (round % 2 == 0) .lossless else .lossy });
+        defer gpa.free(whole);
+        errdefer std.debug.print("round {d}\n", .{round});
+
+        for (0..60) |_| {
+            bytes.clearRetainingCapacity();
+            try bytes.appendSlice(gpa, whole);
+            const payload = whole.len - block.header_len;
+            switch (r.uintLessThan(u32, 5)) {
+                0 => bytes.items.len -= r.uintAtMost(usize, @min(payload, 40)),
+                1 => try bytes.appendNTimes(gpa, r.int(u8), r.intRangeAtMost(usize, 1, 9)),
+                2 => bytes.items[block.header_len + r.uintLessThan(usize, @min(payload, 600))] = r.int(u8),
+                3 => bytes.items[block.header_len + r.uintLessThan(usize, payload)] ^= @as(u8, 1) << r.int(u3),
+                else => {
+                    // The spectrum and peak counts, the scales, and the layouts.
+                    bytes.items[([_]usize{ 0, 4, 5, 8, 12, 13, 14, 15, 19 })[r.uintLessThan(usize, 9)]] = r.uintLessThan(u8, 40);
+                    const count = std.mem.readInt(u16, bytes.items[0..2], .little);
+                    const peaks = std.mem.readInt(u32, bytes.items[4..8], .little);
+                    std.mem.writeInt(u32, bytes.items[32..36], 28 * @as(u32, count) +% 12 *% peaks, .little);
+                },
+            }
+            reseal(bytes.items);
+            const columns = (decoder.decode(bytes.items) catch {
+                refused += 1;
+                continue;
+            }).columns;
+            var at: usize = 0;
+            for (columns.peak_counts) |n| {
+                var before: f64 = 0;
+                for (columns.mz[at..][0..n]) |v| {
+                    try std.testing.expect(v >= before and std.math.isFinite(v));
+                    before = v;
+                }
+                at += n;
+            }
+        }
+    }
+    try std.testing.expect(refused > 1000);
+}
+
+// --- Hand-written payloads ---
+
+/// Writes a payload the way the format describes it, with every chunk stored.
+const Payload = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *Payload) void {
+        self.bytes.deinit(gpa);
+    }
+
+    fn int(self: *Payload, comptime T: type, v: T) !void {
+        var buffer: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &buffer, v, .little);
+        try self.bytes.appendSlice(gpa, &buffer);
+    }
+
+    fn stream(self: *Payload, data: []const u8) !void {
+        if (data.len == 0) return;
+        try self.bytes.append(gpa, 0);
+        try self.bytes.appendSlice(gpa, data);
+    }
+
+    fn planes(self: *Payload, comptime T: type, values: []const T) !void {
+        if (values.len == 0) return;
+        for (0..@sizeOf(T)) |k| {
+            try self.bytes.append(gpa, 0);
+            for (values) |v| try self.bytes.append(gpa, @truncate(v >> @intCast(8 * k)));
+        }
+    }
+
+    /// One spectrum's place, id, time, precursor, and peak count.
+    fn spectrum(self: *Payload, scan_id: u32, rt: f32, precursor: f64, peaks: u32) !void {
+        try self.bytes.append(gpa, 0);
+        try self.int(u32, 3);
+        try self.int(u32, scan_id);
+        try self.int(u32, @bitCast(rt));
+        try self.int(u64, @bitCast(precursor));
+        try self.int(u32, peaks);
+    }
+
+    fn runs(self: *Payload, zeros: []const u8, values: []const u8) !void {
+        for ([_][]const u8{ zeros, values }) |lengths| {
+            try self.int(u32, @intCast(lengths.len));
+            try self.stream(lengths);
+        }
+    }
+
+    /// The complete block. The caller frees the bytes.
+    fn seal(self: *Payload, peaks: u32, layouts: [2]u8, scales: struct { mz: u32 = 0, quant: u16 = 0, log_max: f32 = 0 }) ![]u8 {
+        const bytes = try gpa.alloc(u8, block.header_len + self.bytes.items.len);
+        @memset(bytes[0..block.header_len], 0);
+        @memcpy(bytes[block.header_len..], self.bytes.items);
+        std.mem.writeInt(u16, bytes[0..2], 1, .little);
+        bytes[2] = 2;
+        std.mem.writeInt(u32, bytes[4..8], peaks, .little);
+        std.mem.writeInt(u32, bytes[8..12], scales.mz, .little);
+        std.mem.writeInt(u16, bytes[12..14], scales.quant, .little);
+        bytes[14..16].* = layouts;
+        std.mem.writeInt(u32, bytes[16..20], @bitCast(scales.log_max), .little);
+        std.mem.writeInt(u32, bytes[20..24], @bitCast(@as(f32, 1.5)), .little);
+        std.mem.writeInt(u32, bytes[24..28], @bitCast(@as(f32, 1.5)), .little);
+        std.mem.writeInt(u32, bytes[32..36], 28 + 12 * peaks, .little);
+        reseal(bytes);
+        return bytes;
+    }
+};
+
+const f32_differences = 0x00;
+const f64_differences = 0x01;
+const f32_dictionary = 0x10;
+const f64_curve = 0x21;
+const code_curve = 0x22;
+const bits_plain = 0x00;
+const integers_plain = 0x01;
+const integer_differences = 0x11;
+const integer_lines = 0x21;
+
+fn bits32(v: f32) u32 {
+    return @bitCast(v);
+}
+
+fn bits64(v: f64) u64 {
+    return @bitCast(v);
+}
+
+fn expectHandWritten(payload: *Payload, layouts: [2]u8, scale: u32, mz: []const f64, intensity: []const f32) !void {
+    const bytes = try payload.seal(@intCast(mz.len), layouts, .{ .mz = scale });
+    defer gpa.free(bytes);
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    const columns = (try decoder.decode(bytes)).columns;
+    try std.testing.expectEqualSlices(u32, &.{3}, columns.indices);
+    try std.testing.expectEqualSlices(u32, &.{7}, columns.scan_ids);
+    try std.testing.expectEqualSlices(f32, &.{1.5}, columns.rt_seconds);
+    try std.testing.expectEqualSlices(f64, &.{500.25}, columns.precursor_mz);
+    try expectBits(f64, mz, columns.mz);
+    try expectBits(f32, intensity, columns.intensity);
+}
+
+test "[integration] - [block payload]: reads hand-written differences" {
+    var payload: Payload = .{};
+    defer payload.deinit();
+    try payload.spectrum(7, 1.5, 500.25, 4);
+    // Two zeros, then 9 and 4: the zigzag forms of +9 and -5.
+    try payload.runs(&.{2}, &.{2});
+    try payload.planes(u32, &.{ 18, 9 });
+    // The first m/z as a zigzag difference from zero, then plain differences.
+    try payload.planes(u64, &.{2 * @as(u64, bits32(100.0))});
+    try payload.planes(u32, &.{ bits32(100.5) - bits32(100.0), 0, bits32(300.0) - bits32(100.5) });
+
+    try expectHandWritten(&payload, .{ f32_differences, integer_differences }, 0, &.{ 100.0, 100.5, 100.5, 300.0 }, &.{ 0, 0, 9, 4 });
+}
+
+test "[integration] - [block payload]: reads a hand-written dictionary and lines" {
+    var payload: Payload = .{};
+    defer payload.deinit();
+    try payload.spectrum(7, 1.5, 500.25, 7);
+    // 10, 14, 17, 21: a first, a second, and what the lines 18 and 20 leave.
+    try payload.runs(&.{ 1, 2 }, &.{ 4, 0 });
+    try payload.planes(u32, &.{10});
+    try payload.planes(u32, &.{8});
+    try payload.planes(u32, &.{ 1, 2 });
+    // The values 100 to 106; the spectrum starts at the second. The step between the last two
+    // peaks lies in the middle of a run of zeros.
+    try payload.int(u32, 7);
+    try payload.int(u64, bits32(100.0));
+    var steps: [6]u32 = undefined;
+    for (&steps, 0..) |*step, i| step.* = bits32(101.0 + @as(f32, @floatFromInt(i))) - bits32(100.0 + @as(f32, @floatFromInt(i)));
+    try payload.planes(u32, &steps);
+    try payload.planes(u64, &.{2});
+    try payload.stream(&.{ 1, 1, 0, 1, 0 });
+    try payload.int(u32, 0);
+    try payload.planes(u32, &.{2});
+
+    try expectHandWritten(&payload, .{ f32_dictionary, integer_lines }, 0, &.{ 101, 102, 103, 103, 104, 104, 106 }, &.{ 0, 10, 14, 17, 21, 0, 0 });
+}
+
+/// The start of a payload with six whole intensities and a curve of flight times: `a` is 10 and
+/// `b` is 1/1024, so every prediction `(10 + n / 1024)^2` is exact.
+fn curvePayload(axis: u8) !Payload {
+    var payload: Payload = .{};
+    errdefer payload.deinit();
+    try payload.spectrum(7, 1.5, 500.25, 6);
+    try payload.runs(&.{ 0, 2 }, &.{ 2, 2 });
+    try payload.planes(u32, &.{ 5, 6, 7, 8 });
+    var curve: [25]u8 = undefined;
+    curve[0] = axis;
+    for ([_]f64{ 10.0, 1.0 / 1024.0, 0.0 }, 0..) |v, i| std.mem.writeInt(u64, curve[1 + 8 * i ..][0..8], bits64(v), .little);
+    try payload.int(u32, curve.len);
+    try payload.stream(&curve);
+    return payload;
+}
+
+fn flightTime(n: f64) f64 {
+    const t = 10.0 + n / 1024.0;
+    return t * t;
+}
+
+test "[integration] - [block payload]: reads hand-written curves, shifts, and escapes" {
+    var payload = try curvePayload(2);
+    defer payload.deinit();
+    // The first run is 3 units up. The second starts 2 lower; its second peak is left at +300,
+    // which moves the shift of the two after it.
+    try payload.planes(u64, &.{ 6, 3 });
+    try payload.stream(&.{ 0, 1, 2, 255, 0, 1 });
+    try payload.int(u32, 1);
+    try payload.planes(u64, &.{600});
+    // Bins 0, 1, 2, 402, 403, 1403: one step in the middle of the zeros, one too long for a byte.
+    try payload.stream(&.{ 1, 1, 1, 255 });
+    try payload.int(u32, 1);
+    try payload.planes(u32, &.{1000});
+    try payload.planes(u32, &.{400});
+
+    var expected = [_]u64{ bits64(flightTime(0)) + 3, bits64(flightTime(1)) + 2, bits64(flightTime(2)) + 2, bits64(flightTime(402)) + 301, bits64(flightTime(403)) + 301, bits64(flightTime(1403)) + 300 };
+    try expectHandWritten(&payload, .{ f64_curve, integers_plain }, 0, @ptrCast(&expected), &.{ 5, 6, 0, 0, 7, 8 });
+}
+
+test "[integration] - [block payload]: reads hand-written codes on a curve" {
+    var payload = try curvePayload(2);
+    defer payload.deinit();
+    // Shifts count eighths of a code. The first 4 leave the first prediction halfway between two
+    // codes, and halves go to the even one; 4 more make a whole code.
+    try payload.planes(u64, &.{ 8, 8 });
+    try payload.stream(&.{ 0, 0, 0, 0, 0, 3 });
+    try payload.int(u32, 0);
+    try payload.stream(&.{ 1, 1, 1, 1 });
+    try payload.int(u32, 0);
+    try payload.planes(u32, &.{1});
+
+    var expected: [6]f64 = undefined;
+    for (&expected, 0..) |*mz, i| {
+        const scaled = flightTime(@floatFromInt(i)) * 100_000.0 + @as(f64, if (i < 2) 0.5 else 1.0);
+        var code = @floor(scaled);
+        const rest = scaled - code;
+        if (rest > 0.5 or (rest == 0.5 and @mod(code, 2.0) == 1.0)) code += 1;
+        mz.* = (if (i == 5) code - 2 else code) / 100_000.0;
+    }
+    try std.testing.expectEqual(100.0, expected[0]);
+    try expectHandWritten(&payload, .{ code_curve, integers_plain }, 100_000, &expected, &.{ 5, 6, 0, 0, 7, 8 });
+}
+
+test "[failure] - [block payload]: names what is wrong with a column" {
+    const Case = struct {
+        expected: anyerror,
+        layouts: [2]u8 = .{ f32_differences, integers_plain },
+        /// The runs, the bytes after them, and whether they stand for the whole rest.
+        zeros: []const u8 = &.{1},
+        values: []const u8 = &.{2},
+        intensities: []const u32 = &.{ 5, 6 },
+        firsts: []const u64 = &.{2 * @as(u64, @as(u32, @bitCast(@as(f32, 100.0))))},
+        differences: []const u32 = &.{ 1, 1 },
+        extra: []const u8 = &.{},
+    };
+    const cases = [_]Case{
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 1, 1 } },
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{2} },
+        .{ .expected = error.InvalidIntensityPayload, .values = &.{1}, .intensities = &.{5} },
+        // Empty runs in the middle of a spectrum.
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 1, 0 }, .values = &.{ 1, 1 } },
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 1, 1 }, .values = &.{ 0, 1 }, .intensities = &.{5} },
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 0, 1 }, .values = &.{ 0, 2 } },
+        // Runs past the spectrum, too many, and longer than they need to be.
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 1, 1 }, .values = &.{ 2, 1 } },
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 1, 1, 1, 1, 1 }, .values = &.{2} },
+        .{ .expected = error.InvalidIntensityPayload, .zeros = &.{ 0x81, 0x00 }, .values = &.{ 0x82, 0x00 } },
+        // A zero among the other values, and integers past f32's whole range.
+        .{ .expected = error.InvalidIntensityPayload, .intensities = &.{ 5, 0 } },
+        .{ .expected = error.InvalidIntensityPayload, .layouts = .{ f32_differences, bits_plain }, .intensities = &.{ 0, 5 } },
+        .{ .expected = error.InvalidIntensityPayload, .intensities = &.{ 5, 1 << 31 } },
+        // m/z that fall, are infinite, or do not fit their type.
+        .{ .expected = error.InvalidMz, .differences = &.{ 1, 0xffff_ffff } },
+        .{ .expected = error.InvalidMz, .firsts = &.{2 * @as(u64, 0x7f7f_ffff)} },
+        .{ .expected = error.InvalidMz, .firsts = &.{1} },
+        .{ .expected = error.InvalidMzPayload, .firsts = &.{1 << 32} },
+        .{ .expected = error.TrailingBlockPayload, .extra = &.{0} },
+        .{ .expected = error.UnexpectedEndOfStream, .differences = &.{} },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var payload: Payload = .{};
+        defer payload.deinit();
+        try payload.spectrum(7, 1.5, 0, 3);
+        try payload.runs(case.zeros, case.values);
+        try payload.planes(u32, case.intensities);
+        try payload.planes(u64, case.firsts);
+        try payload.planes(u32, case.differences);
+        try payload.bytes.appendSlice(gpa, case.extra);
+        const bytes = try payload.seal(3, case.layouts, .{});
+        defer gpa.free(bytes);
+        try expectRefused(case.expected, bytes);
+    }
+}
+
+test "[failure] - [block dictionary]: refuses places and values it does not have" {
+    const Case = struct {
+        expected: anyerror,
+        size: u32 = 3,
+        first: u64 = 1000,
+        differences: []const u32 = &.{ 5, 5 },
+        start: u64 = 0,
+        steps: []const u8 = &.{ 1, 1 },
+        long: []const u32 = &.{},
+    };
+    const cases = [_]Case{
+        .{ .expected = error.InvalidMzPayload, .size = 0 },
+        .{ .expected = error.InvalidMzPayload, .size = 4 },
+        .{ .expected = error.InvalidMzPayload, .first = 1 << 32 },
+        .{ .expected = error.InvalidMz, .differences = &.{ 5, 0 } },
+        .{ .expected = error.InvalidMz, .first = 0x7f7f_fffe },
+        .{ .expected = error.InvalidMzPayload, .start = 2 },
+        .{ .expected = error.InvalidMzPayload, .start = 1 << 32 },
+        .{ .expected = error.InvalidMzPayload, .steps = &.{ 1, 2 } },
+        // An escape without its step, one that needed none, and one step too many.
+        .{ .expected = error.InvalidMzPayload, .steps = &.{ 1, 255 } },
+        .{ .expected = error.InvalidMzPayload, .steps = &.{ 0, 255 }, .long = &.{1} },
+        .{ .expected = error.InvalidMzPayload, .long = &.{300} },
+        .{ .expected = error.InvalidMzPayload, .long = &.{ 300, 300, 300 } },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var payload: Payload = .{};
+        defer payload.deinit();
+        try payload.spectrum(7, 1.5, 0, 3);
+        try payload.runs(&.{}, &.{});
+        try payload.planes(u32, &.{ 5, 6, 7 });
+        try payload.int(u32, case.size);
+        try payload.int(u64, case.first);
+        try payload.planes(u32, case.differences);
+        try payload.planes(u64, &.{case.start});
+        try payload.stream(case.steps);
+        try payload.int(u32, @intCast(case.long.len));
+        try payload.planes(u32, case.long);
+        const bytes = try payload.seal(3, .{ f32_dictionary, integers_plain }, .{});
+        defer gpa.free(bytes);
+        try expectRefused(case.expected, bytes);
+    }
+}
+
+test "[failure] - [block curve]: refuses impossible curves, bins, and rests" {
+    const Case = struct {
+        expected: anyerror,
+        axis: u8 = 2,
+        jumps: []const u64 = &.{ 0, 0 },
+        rests: []const u8 = &.{ 0, 0, 0, 0, 0, 0 },
+        long_rests: []const u64 = &.{},
+        steps: []const u8 = &.{ 1, 1, 1, 1 },
+        long_steps: []const u32 = &.{},
+        gap: u32 = 1,
+    };
+    const cases = [_]Case{
+        .{ .expected = error.InvalidMzPayload, .axis = 3 },
+        // Without a curve its parameters are left over.
+        .{ .expected = error.InvalidMzPayload, .axis = 0, .jumps = &.{}, .rests = &.{ 0, 0, 0, 0, 0, 0 }, .steps = &.{} },
+        .{ .expected = error.InvalidMzPayload, .gap = 1 << 26 },
+        .{ .expected = error.InvalidMzPayload, .rests = &.{ 0, 255, 0, 0, 0, 0 } },
+        .{ .expected = error.InvalidMzPayload, .rests = &.{ 0, 255, 0, 0, 0, 0 }, .long_rests = &.{7} },
+        .{ .expected = error.InvalidMzPayload, .long_rests = &.{900} },
+        .{ .expected = error.InvalidMzPayload, .long_steps = &.{ 300, 300, 300, 300, 300 } },
+        // Shifts that turn the values around or out of the finite range.
+        .{ .expected = error.InvalidMz, .jumps = &.{ 0, (1 << 60) - 1 } },
+        .{ .expected = error.InvalidMz, .jumps = &.{ 0, 1 << 63 } },
+        .{ .expected = error.InvalidMz, .jumps = &.{ 1, 0 }, .rests = &.{ 0, 0, 0, 0, 0, 255 }, .long_rests = &.{(1 << 62) - 1} },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var payload = try curvePayload(case.axis);
+        defer payload.deinit();
+        try payload.planes(u64, case.jumps);
+        try payload.stream(case.rests);
+        try payload.int(u32, @intCast(case.long_rests.len));
+        try payload.planes(u64, case.long_rests);
+        try payload.stream(case.steps);
+        try payload.int(u32, @intCast(case.long_steps.len));
+        try payload.planes(u32, case.long_steps);
+        if (case.axis != 0) try payload.planes(u32, &.{case.gap});
+        const bytes = try payload.seal(6, .{ f64_curve, integers_plain }, .{});
+        defer gpa.free(bytes);
+        try expectRefused(case.expected, bytes);
+    }
+}
+
+// --- Header ---
+
+test "[unit] - [block admission]: ends a block at either limit" {
+    const spectra = block.max_block_spectra;
+    const peaks = block.max_block_peaks;
+    try std.testing.expect(!try block.blockNeedsFlush(1, peaks - 1, 1, spectra));
+    try std.testing.expect(try block.blockNeedsFlush(1, peaks, 1, spectra));
+    try std.testing.expect(try block.blockNeedsFlush(spectra, 0, 0, spectra));
+    try std.testing.expect(!try block.blockNeedsFlush(0, 0, peaks, spectra));
+    // Small spectra fill a block past 128 of them, until it has 65,536 peaks.
+    try std.testing.expect(!try block.blockNeedsFlush(128, 65535, 1, spectra));
+    try std.testing.expect(!try block.blockNeedsFlush(127, 65536, 1, spectra));
+    try std.testing.expect(try block.blockNeedsFlush(128, 65536, 1, spectra));
+    try std.testing.expect(try block.blockNeedsFlush(16, 0, 0, 16));
+    try std.testing.expectError(error.BlockResourceLimit, block.blockNeedsFlush(0, 0, peaks + 1, spectra));
+    try std.testing.expectError(error.InvalidBlockSize, block.blockNeedsFlush(0, 0, 0, 0));
+    try std.testing.expectError(error.InvalidBlockSize, block.blockNeedsFlush(0, 0, 0, spectra + 1));
+}
+
+test "[integration] - [block header]: states values, layouts, and scales" {
+    var mz_a = [_]f64{ 100.0, 100.125, 101.5 };
+    var intensity_a = [_]f32{ 10.5, 20.0, 30.0 };
+    var mz_b = [_]f64{ 200.0, 200.2 };
+    var intensity_b = [_]f32{ 5.0, 1.5 };
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 10.5, .ms_level = 2, .precursor_mz = 500.25, .mz = &mz_a, .intensity = &intensity_a },
+        .{ .scan_id = 2, .rt_seconds = 10.0, .ms_level = 2, .precursor_mz = 500.75, .mz = &mz_b, .intensity = &intensity_b },
+    };
+
+    const lossless = try expectRoundTrip(&spectra, .{});
+    try std.testing.expectEqual(block.BlockHeader{
+        .spectrum_count = 2,
         .ms_level = 2,
-        .flags = block.flag_lossless_intensity_raw | block.flag_lossless_mz_f32,
-        .total_peaks = 0,
-        .mz_scale_factor = 0,
-        .intensity_quant = 0,
-        .intensity_log_scale_lo = 0,
-        .mz_bit_width = 0,
-        .intensity_bit_width = 0,
-        .intensity_log_scale_hi = 0,
-        .rt_min = 0.0,
-        .rt_max = 0.0,
-        .payload_bytes = 0,
-        .decompressed_bytes = 28,
-        .checksum = 0,
+        .total_peaks = 5,
+        .mz_values = .f64_bits,
+        .intensity_transform = lossless.intensity_transform,
+        .rt_min = 10.0,
+        .rt_max = 10.5,
+        .payload_bytes = lossless.payload_bytes,
+        .checksum = lossless.checksum,
+    }, lossless);
+
+    const lossy = try expectRoundTrip(&spectra, .{ .mode = .lossy, .intensity_quant = 4096 });
+    try std.testing.expectEqual(block.BlockHeader{
+        .spectrum_count = 2,
+        .ms_level = 2,
+        .total_peaks = 5,
+        .mz_scale_factor = 500_000,
+        .intensity_quant = 4096,
+        .mz_values = .codes,
+        .intensity_values = .levels,
+        .intensity_transform = lossy.intensity_transform,
+        .intensity_log_max = @floatCast(std.math.log1p(@as(f64, 30.0))),
+        .rt_min = 10.0,
+        .rt_max = 10.5,
+        .payload_bytes = lossy.payload_bytes,
+        .checksum = lossy.checksum,
+    }, lossy);
+}
+
+test "[failure] - [block header]: refuses impossible fields before reading the payload" {
+    var mz = [_]f64{ 100.1, 200.2 };
+    var intensity = [_]f32{ 1.5, 2.5 };
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = &mz, .intensity = &intensity },
     };
+    const lossless = try encodeBlock(gpa, &spectra, .{});
+    defer gpa.free(lossless);
+    const lossy = try encodeBlock(gpa, &spectra, .{ .mode = .lossy });
+    defer gpa.free(lossy);
+
+    const Case = struct { expected: anyerror, lossy: bool = false, at: usize, value: u8 };
+    for ([_]Case{
+        .{ .expected = error.EmptyBlock, .at = 0, .value = 0 },
+        .{ .expected = error.BlockResourceLimit, .at = 1, .value = block.max_block_spectra >> 8 },
+        .{ .expected = error.UnsupportedMsLevel, .at = 2, .value = 3 },
+        .{ .expected = error.NonzeroReserved, .at = 3, .value = 1 },
+        .{ .expected = error.BlockResourceLimit, .at = 6, .value = 9 },
+        .{ .expected = error.DecompressedBytesMismatch, .at = 4, .value = 1 },
+        .{ .expected = error.DecompressedBytesMismatch, .at = 32, .value = 0 },
+        .{ .expected = error.InvalidBlockHeader, .at = 8, .value = 1 },
+        .{ .expected = error.InvalidBlockHeader, .at = 12, .value = 1 },
+        .{ .expected = error.InvalidBlockHeader, .at = 19, .value = 1 },
+        .{ .expected = error.InvalidBlockLayout, .at = 14, .value = 0x03 },
+        .{ .expected = error.InvalidBlockLayout, .at = 14, .value = 0x31 },
+        // A curve of f32 values.
+        .{ .expected = error.InvalidBlockLayout, .at = 14, .value = 0x20 },
+        .{ .expected = error.InvalidBlockLayout, .at = 15, .value = 0x03 },
+        .{ .expected = error.InvalidBlockLayout, .at = 15, .value = 0x30 },
+        .{ .expected = error.BlockResourceLimit, .at = 30, .value = 1 },
+        // Codes and levels without their scales.
+        .{ .expected = error.InvalidBlockHeader, .lossy = true, .at = 14, .value = 0x01 },
+        .{ .expected = error.InvalidBlockHeader, .lossy = true, .at = 15, .value = 0x00 },
+    }) |case| {
+        errdefer std.debug.print("byte {d} as {x}\n", .{ case.at, case.value });
+        const bytes = if (case.lossy) lossy else lossless;
+        const before = bytes[case.at];
+        bytes[case.at] = case.value;
+        defer bytes[case.at] = before;
+        try std.testing.expectError(case.expected, block.BlockHeader.read(bytes));
+        try expectRefused(case.expected, bytes);
+    }
+    // Scales that no logarithm of an intensity gives.
+    for ([_]f32{ -1.0, -0.0, std.math.inf(f32), std.math.nan(f32) }) |log_max| {
+        std.mem.writeInt(u32, lossy[16..20], bits32(log_max), .little);
+        try expectRefused(error.InvalidBlockHeader, lossy);
+    }
+    try std.testing.expectError(error.UnexpectedEndOfStream, block.BlockHeader.read(lossless[0 .. block.header_len - 1]));
 }
 
-test "[unit] - [block resource budget]: enforces counts and admission boundaries" {
-    try block.validateBlockCounts(block.MAX_BLOCK_SPECTRA, block.MAX_BLOCK_PEAKS);
-    try std.testing.expectError(
-        error.BlockResourceLimit,
-        block.validateBlockCounts(block.MAX_BLOCK_SPECTRA + 1, block.MAX_BLOCK_PEAKS),
-    );
-    try std.testing.expectError(
-        error.BlockResourceLimit,
-        block.validateBlockCounts(block.MAX_BLOCK_SPECTRA, block.MAX_BLOCK_PEAKS + 1),
-    );
-
-    try std.testing.expect(!try block.blockNeedsFlush(1, block.MAX_BLOCK_PEAKS - 1, 1, block.MAX_BLOCK_SPECTRA));
-    try std.testing.expect(try block.blockNeedsFlush(1, block.MAX_BLOCK_PEAKS, 1, block.MAX_BLOCK_SPECTRA));
-    try std.testing.expect(try block.blockNeedsFlush(block.MAX_BLOCK_SPECTRA, 0, 0, block.MAX_BLOCK_SPECTRA));
-    try std.testing.expectError(
-        error.BlockResourceLimit,
-        block.blockNeedsFlush(0, 0, block.MAX_BLOCK_PEAKS + 1, block.MAX_BLOCK_SPECTRA),
-    );
-    try std.testing.expectError(
-        error.Overflow,
-        block.blockNeedsFlush(1, std.math.maxInt(usize), 1, block.MAX_BLOCK_SPECTRA),
-    );
-
-    try std.testing.expectEqual(
-        @as(usize, 6_295_040),
-        try block.logicalBlockBytes(block.MAX_BLOCK_SPECTRA, block.MAX_BLOCK_PEAKS),
-    );
-    try std.testing.expectEqual(
-        @as(usize, 18_356_956),
-        try block.maxBlockPayloadBytes(block.MAX_BLOCK_SPECTRA, block.MAX_BLOCK_PEAKS),
-    );
-    try std.testing.expectError(error.Overflow, block.logicalBlockBytes(std.math.maxInt(usize), 0));
-    try std.testing.expectError(error.Overflow, block.logicalBlockBytes(0, std.math.maxInt(usize)));
-    try std.testing.expectError(error.Overflow, block.maxBlockPayloadBytes(std.math.maxInt(usize), 0));
-    try std.testing.expectError(error.Overflow, block.maxBlockPayloadBytes(0, std.math.maxInt(usize)));
-}
-
-test "[integration] - [block resource budget]: preserves an all-zero-peak block" {
-    var empty_mz: [0]f64 = .{};
-    var empty_intensity: [0]f32 = .{};
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &empty_mz, .intensity = &empty_intensity },
-        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 501.0, .mz = &empty_mz, .intensity = &empty_intensity },
+test "[failure] - [block without peaks]: refuses layouts it has no use for" {
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &.{}, .intensity = &.{} },
+        .{ .scan_id = 2, .rt_seconds = -0.0, .ms_level = 1, .precursor_mz = -0.0, .mz = &.{}, .intensity = &.{} },
     };
+    for ([_]block.Mode{ .lossless, .lossy }) |mode| {
+        const header = try expectRoundTrip(&spectra, .{ .mode = mode });
+        try std.testing.expect(header.isExact());
+    }
 
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-    const header = try block.parseHeader(encoded);
-    try std.testing.expectEqual(@as(u32, 0), header.total_peaks);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-    try std.testing.expectEqual(@as(usize, 2), decoded.len);
-    try std.testing.expectEqual(@as(usize, 0), decoded[0].mz.len);
-    try std.testing.expectEqual(@as(usize, 0), decoded[1].intensity.len);
-}
-
-test "[failure] - [block resource budget]: rejects hostile headers before allocation" {
-    var header: [block.header_len]u8 = @splat(0);
-    std.mem.writeInt(u16, header[0..2], @intCast(block.MAX_BLOCK_SPECTRA + 1), .little);
-    std.mem.writeInt(u32, header[4..8], 1, .little);
-
-    try std.testing.expectError(
-        error.BlockResourceLimit,
-        block.decodeBlockWithScratch(std.testing.failing_allocator, std.testing.failing_allocator, &header),
-    );
-
-    std.mem.writeInt(u16, header[0..2], 1, .little);
-    std.mem.writeInt(u32, header[4..8], @intCast(block.MAX_BLOCK_PEAKS + 1), .little);
-    try std.testing.expectError(
-        error.BlockResourceLimit,
-        block.decodeBlockWithScratch(std.testing.failing_allocator, std.testing.failing_allocator, &header),
-    );
-
-    std.mem.writeInt(u32, header[4..8], 1, .little);
-    header[2] = 1;
-    header[3] = block.flag_lossless_intensity_raw | block.flag_lossless_mz_f32;
-    std.mem.writeInt(
-        u32,
-        header[32..36],
-        @intCast(try block.logicalBlockBytes(1, 1)),
-        .little,
-    );
-    const payload_limit = try block.maxBlockPayloadBytes(1, 1);
-    std.mem.writeInt(u32, header[28..32], @intCast(payload_limit + 1), .little);
-    try std.testing.expectError(
-        error.BlockResourceLimit,
-        block.decodeBlockWithScratch(std.testing.failing_allocator, std.testing.failing_allocator, &header),
-    );
-}
-
-fn expectMzBits(expected_mz: []const f64, actual_mz: []const f64) !void {
-    try std.testing.expectEqual(expected_mz.len, actual_mz.len);
-    for (expected_mz, actual_mz) |expected, actual| {
-        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(actual)));
+    const bytes = try encodeBlock(gpa, &spectra, .{});
+    defer gpa.free(bytes);
+    for ([_]usize{ 14, 15 }) |at| {
+        bytes[at] = 1;
+        defer bytes[at] = 0;
+        reseal(bytes);
+        try expectRefused(error.InvalidBlockLayout, bytes);
     }
 }
 
-test "[integration] - [lossless block header]: stores exact fields and values" {
-    // All m/z values are f32-exact so the f32 bit-cast path is taken.
-    var mz_1 = [_]f64{ 100.0, 100.125, 101.5 };
-    var intensity_1 = [_]f32{ 10.0, 20.0, 30.0 };
-    var mz_2 = [_]f64{ 200.0, 200.25 };
-    var intensity_2 = [_]f32{ 5.0, 1.5 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 10.0, .ms_level = 2, .precursor_mz = 500.25, .mz = mz_1[0..], .intensity = intensity_1[0..] },
-        .{ .scan_id = 2, .rt_seconds = 10.5, .ms_level = 2, .precursor_mz = 500.75, .mz = mz_2[0..], .intensity = intensity_2[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expectEqual(@as(u16, 2), header.spectrum_count);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) != 0);
-    try std.testing.expect((header.flags & block.flag_lossless_mz_f32) != 0);
-    try std.testing.expectEqual(@as(u32, 0), header.mz_scale_factor);
-    try std.testing.expectEqual(@as(u16, 0), header.intensity_quant);
-    try std.testing.expectEqual(@as(u16, 0), header.intensity_log_scale_lo);
-    try std.testing.expectEqual(@as(u16, 0), header.intensity_log_scale_hi);
-    try std.testing.expectEqual(@as(f32, 10.0), header.rt_min);
-    try std.testing.expectEqual(@as(f32, 10.5), header.rt_max);
-    try std.testing.expectEqual(
-        @as(u32, @intCast(try block.logicalBlockBytes(2, 5))),
-        header.decompressed_bytes,
-    );
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, spectra.len), decoded.len);
-    inline for (spectra, 0..) |expected, idx| {
-        const actual = decoded[idx];
-        try std.testing.expectEqual(expected.scan_id, actual.scan_id);
-        try std.testing.expectEqual(expected.rt_seconds, actual.rt_seconds);
-        try std.testing.expectEqual(expected.ms_level, actual.ms_level);
-        try std.testing.expectEqual(expected.precursor_mz, actual.precursor_mz);
-        try std.testing.expectEqualSlices(f64, expected.mz, actual.mz);
-        try std.testing.expectEqualSlices(f32, expected.intensity, actual.intensity);
-    }
-}
-
-test "lossless block round-trip preserves empty and adversarial spectra exactly" {
-    // All m/z values are f32-exact so the f32 bit-cast path is taken.
-    const empty_mz = [_]f64{};
-    const empty_intensity = [_]f32{};
-    var mz_single = [_]f64{123.0};
-    var intensity_single = [_]f32{42.0};
-    var mz_dense = [_]f64{ 500.0, 500.125, 500.25, 501.0 };
-    var intensity_dense = [_]f32{ 0.0, 1.0, 10.0, 1000.0 };
-    var mz_tail = [_]f64{ 900.125, 900.25 };
-    var intensity_tail = [_]f32{ 7.5, 8.5 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 10, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 444.1, .mz = empty_mz[0..], .intensity = empty_intensity[0..] },
-        .{ .scan_id = 11, .rt_seconds = 1.1, .ms_level = 2, .precursor_mz = 444.2, .mz = mz_single[0..], .intensity = intensity_single[0..] },
-        .{ .scan_id = 12, .rt_seconds = 1.2, .ms_level = 2, .precursor_mz = 444.3, .mz = mz_dense[0..], .intensity = intensity_dense[0..] },
-        .{ .scan_id = 13, .rt_seconds = 1.3, .ms_level = 2, .precursor_mz = 444.4, .mz = mz_tail[0..], .intensity = intensity_tail[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, spectra.len), decoded.len);
-    inline for (spectra, 0..) |expected, idx| {
-        const actual = decoded[idx];
-        try std.testing.expectEqual(expected.scan_id, actual.scan_id);
-        try std.testing.expectEqual(expected.rt_seconds, actual.rt_seconds);
-        try std.testing.expectEqual(expected.ms_level, actual.ms_level);
-        try std.testing.expectEqual(expected.precursor_mz, actual.precursor_mz);
-        try std.testing.expectEqualSlices(f64, expected.mz, actual.mz);
-        try std.testing.expectEqualSlices(f32, expected.intensity, actual.intensity);
-    }
-}
-
-test "block encoding rejects mixed ms levels" {
-    var mz_ms1 = [_]f64{100.0};
-    var intensity_ms1 = [_]f32{1.0};
-    var mz_ms2 = [_]f64{200.0};
-    var intensity_ms2 = [_]f32{2.0};
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz_ms1[0..], .intensity = intensity_ms1[0..] },
-        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_ms2[0..], .intensity = intensity_ms2[0..] },
-    };
-
-    try std.testing.expectError(error.MixedMsLevel, block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless }));
-}
-
-test "lossless block encoding rejects non-monotonic m/z arrays" {
-    var mz = [_]f64{ 300.0, 299.5, 301.0 };
-    var intensity = [_]f32{ 1.0, 2.0, 3.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 5, .rt_seconds = 5.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-
-    try std.testing.expectError(error.NonMonotonicInput, block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless }));
-}
-
-test "[failure] - [lossless m/z]: rejects values outside the exact domain" {
-    const invalid = [_]f64{
-        -0.0,
-        -1.0,
-        std.math.inf(f64),
-        std.math.nan(f64),
-    };
-    var intensity = [_]f32{1.0};
-    for (invalid) |value| {
-        var mz = [_]f64{value};
-        const spectra = [_]binary_reader.RawSpectrum{.{
-            .scan_id = 1,
-            .rt_seconds = 1.0,
-            .ms_level = 2,
-            .precursor_mz = 500.0,
-            .mz = &mz,
-            .intensity = &intensity,
-        }};
-        try std.testing.expectError(
-            error.InvalidMz,
-            block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless }),
-        );
-    }
-}
-
-test "[failure] - [block checksum]: rejects a changed header or payload byte" {
-    var mz = [_]f64{ 700.00000125, 700.00000375 };
-    var intensity = [_]f32{ 8.0, 9.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 77, .rt_seconds = 7.7, .ms_level = 2, .precursor_mz = 777.7, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
-    defer std.testing.allocator.free(encoded);
-
-    // The m/z scale, the level count, and both halves of the intensity scale: other values pass
-    // every other check and decode to other peaks. The last case is the first payload byte.
-    for ([_]usize{ 8, 12, 14, 18, block.header_len }) |at| {
-        encoded[at] ^= 0x01;
-        defer encoded[at] ^= 0x01;
-        try std.testing.expectError(error.ChecksumMismatch, block.decodeBlock(std.testing.allocator, encoded));
-        try std.testing.expectError(error.ChecksumMismatch, block.verifyBlockChecksum(encoded));
-    }
-}
-
-test "[property] - [block header]: rejects every flipped bit in both modes" {
-    var mz = [_]f64{ 100.25, 101.5, 103.0 };
-    var intensity = [_]f32{ 1.0, 250.0, 9000.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 5, .rt_seconds = 1.5, .ms_level = 1, .precursor_mz = 0.0, .mz = mz[0..], .intensity = intensity[0..] },
+test "[property] - [block header]: refuses every flipped bit in both modes" {
+    var mz = [_]f64{ 100.25, 101.51, 103.0 };
+    var intensity = [_]f32{ 1.5, 250.0, 9000.0 };
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 5, .rt_seconds = 1.5, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
         .{ .scan_id = 7, .rt_seconds = 2.5, .ms_level = 1, .precursor_mz = 0.0, .mz = mz[0..2], .intensity = intensity[0..2] },
     };
-
-    for ([_]block.EncodeOptions{ .{ .mode = .lossless }, .{ .mode = .lossy } }) |options| {
-        const encoded = try block.encodeBlock(std.testing.allocator, &spectra, options);
-        defer std.testing.allocator.free(encoded);
-
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    for ([_]block.Mode{ .lossless, .lossy }) |mode| {
+        const bytes = try encodeBlock(gpa, &spectra, .{ .mode = mode });
+        defer gpa.free(bytes);
         for (0..8 * block.header_len) |bit| {
             const mask = @as(u8, 1) << @intCast(bit % 8);
-            encoded[bit / 8] ^= mask;
-            defer encoded[bit / 8] ^= mask;
-            const decoded = block.decodeBlock(std.testing.allocator, encoded) catch continue;
-            binary_reader.freeSpectra(std.testing.allocator, decoded);
-            std.debug.print("a {t} block decodes with header bit {} flipped\n", .{ options.mode, bit });
+            bytes[bit / 8] ^= mask;
+            defer bytes[bit / 8] ^= mask;
+            _ = decoder.decode(bytes) catch continue;
+            std.debug.print("a {t} block decodes with header bit {d} flipped\n", .{ mode, bit });
             return error.TestUnexpectedResult;
         }
     }
 }
 
-test "[failure] - [block peak counts]: rejects totals that disagree with the payload" {
+test "[failure] - [block frame]: refuses damage, lost and added bytes, and wrong totals" {
     var mz = [_]f64{ 700.00000125, 700.00000375 };
-    var intensity = [_]f32{ 8.0, 9.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 77, .rt_seconds = 7.7, .ms_level = 2, .precursor_mz = 777.7, .mz = mz[0..], .intensity = intensity[0..] },
+    var intensity = [_]f32{ 8.5, 9.5 };
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 77, .rt_seconds = 7.7, .ms_level = 2, .precursor_mz = 777.7, .mz = &mz, .intensity = &intensity },
     };
+    const whole = try encodeBlock(gpa, &spectra, .{});
+    defer gpa.free(whole);
+    const bytes = try std.mem.concat(gpa, u8, &.{ whole, &.{0} });
+    defer gpa.free(bytes);
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
 
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
+    for (block.header_len..whole.len) |at| {
+        bytes[at] ^= 0x01;
+        defer bytes[at] ^= 0x01;
+        try std.testing.expectError(error.ChecksumMismatch, decoder.decode(bytes[0..whole.len]));
+        try std.testing.expectError(error.ChecksumMismatch, decoder.decodeSpectra(bytes[0..whole.len]));
+    }
+    for (0..whole.len) |len| try std.testing.expectError(error.UnexpectedEndOfStream, decoder.decode(bytes[0..len]));
+    try std.testing.expectError(error.TrailingBlockData, decoder.decode(bytes));
 
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-    std.mem.writeInt(u32, corrupted[4..8], 3, .little);
-    std.mem.writeInt(
-        u32,
-        corrupted[32..36],
-        @intCast(try block.logicalBlockBytes(1, 3)),
-        .little,
-    );
-    resealBlock(corrupted);
+    reseal(bytes);
+    try std.testing.expectError(error.TrailingBlockPayload, decoder.decode(bytes));
 
-    try std.testing.expectError(error.InvalidPeakCount, block.decodeBlock(std.testing.allocator, corrupted));
+    @memcpy(bytes[0..whole.len], whole);
+    std.mem.writeInt(u32, bytes[4..8], 3, .little);
+    std.mem.writeInt(u32, bytes[32..36], 28 + 3 * 12, .little);
+    reseal(bytes[0..whole.len]);
+    try std.testing.expectError(error.InvalidPeakCount, decoder.decode(bytes[0..whole.len]));
+
+    @memcpy(bytes[0..whole.len], whole);
+    std.mem.writeInt(u32, bytes[24..28], bits32(8.0), .little);
+    reseal(bytes[0..whole.len]);
+    try std.testing.expectError(error.RtBoundsMismatch, decoder.decode(bytes[0..whole.len]));
+
+    // The decoder still works after everything it refused.
+    try expectDecoded(&spectra, try decoder.decode(whole));
 }
 
-test "block decode rejects trailing payload bytes" {
-    var mz = [_]f64{ 710.00000125, 710.00000375 };
-    var intensity = [_]f32{ 4.0, 5.0 };
+// --- Fidelity ---
 
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 88, .rt_seconds = 8.8, .ms_level = 2, .precursor_mz = 888.8, .mz = mz[0..], .intensity = intensity[0..] },
+test "[integration] - [lossy block]: keeps f32 m/z and whole intensities exact" {
+    var mz: [64]f64 = undefined;
+    var intensity: [64]f32 = undefined;
+    for (&mz, &intensity, 0..) |*m, *v, i| {
+        m.* = @as(f32, @floatCast(300.1 + 0.37 * @as(f64, @floatFromInt(i))));
+        v.* = @floatFromInt(i * i);
+    }
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
     };
+    const exact = try expectRoundTrip(&spectra, .{ .mode = .lossy });
+    try std.testing.expect(exact.isExact());
+    try std.testing.expectEqual(block.MzValues.f32_bits, exact.mz_values);
+    try std.testing.expectEqual(block.IntensityValues.integers, exact.intensity_values);
 
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const extended = try std.testing.allocator.alloc(u8, encoded.len + 1);
-    defer std.testing.allocator.free(extended);
-    @memcpy(extended[0..encoded.len], encoded);
-    extended[encoded.len] = 0;
-
-    const new_payload_len = (encoded.len - block.header_len) + 1;
-    std.mem.writeInt(u32, extended[28..32], @intCast(new_payload_len), .little);
-    resealBlock(extended);
-
-    try std.testing.expectError(error.TrailingBlockPayload, block.decodeBlock(std.testing.allocator, extended));
+    // One value of either kind that is neither makes its column lossy.
+    mz[63] += 1e-9;
+    intensity[5] = 25.5;
+    const lossy = try expectRoundTrip(&spectra, .{ .mode = .lossy });
+    try std.testing.expectEqual(block.MzValues.codes, lossy.mz_values);
+    try std.testing.expectEqual(block.IntensityValues.levels, lossy.intensity_values);
 }
 
-test "[integration] - [lossy block header]: stores scales and bounded values" {
-    var mz_1 = [_]f64{ 300.0, 300.000002, 301.25 };
-    var intensity_1 = [_]f32{ 0.5, 10.0, 250.0 };
-    var mz_2 = [_]f64{ 400.0, 401.0, 402.0 };
-    var intensity_2 = [_]f32{ 1.0, 50.0, 1000.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 10, .rt_seconds = 4.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz_1[0..], .intensity = intensity_1[0..] },
-        .{ .scan_id = 11, .rt_seconds = 4.4, .ms_level = 1, .precursor_mz = 0.0, .mz = mz_2[0..], .intensity = intensity_2[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = 4096 });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expectEqual(@as(u8, 0), header.flags & block.flag_lossless_intensity_raw);
-    try std.testing.expectEqual(@as(u32, 500_000), header.mz_scale_factor);
-    try std.testing.expectEqual(@as(u16, 4096), header.intensity_quant);
-    try std.testing.expect(std.math.isFinite(@as(f32, @bitCast(
-        @as(u32, header.intensity_log_scale_lo) |
-            (@as(u32, header.intensity_log_scale_hi) << 16),
-    ))));
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    inline for (spectra, 0..) |expected, spectrum_idx| {
-        const actual = decoded[spectrum_idx];
-        try std.testing.expectEqualSlices(f64, expected.mz, actual.mz);
-
-        for (0..expected.intensity.len) |peak_idx| {
-            try std.testing.expectApproxEqRel(expected.intensity[peak_idx], actual.intensity[peak_idx], 0.01);
-        }
+test "[property] - [lossless intensity]: preserves every pattern of the top byte" {
+    const low_bits = [_]u32{ 0x000000, 0x000001, 0x7fffff, 0x800000, 0x800001, 0xffffff, 0x001234, 0x400000 };
+    var mz: [20]f64 = undefined;
+    for (&mz, 0..) |*value, i| value.* = @floatFromInt(100 + i);
+    for (0..256) |top_byte| {
+        var intensity: [20]f32 = undefined;
+        for (&intensity, 0..) |*value, i| value.* = @bitCast(@as(u32, @intCast(top_byte)) << 24 | low_bits[i % low_bits.len]);
+        const spectra = [_]RawSpectrum{
+            .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz, .intensity = &intensity },
+        };
+        _ = try expectRoundTrip(&spectra, .{});
     }
 }
 
 test "[property] - [lossy intensity reference range]: stays below 0.1%" {
-    // This selected 1.0 to approximately 1e7 range stays below 0.1% with the
-    // production default. The format-wide bound is larger for f32 extremes.
+    // From 1.0 to about 1e7. The format-wide bound is larger, for f32 extremes.
     const n = 128;
-    var mz_buf: [n]f64 = undefined;
-    var int_buf: [n]f32 = undefined;
-    for (0..n) |i| {
-        mz_buf[i] = 100.0 + @as(f64, @floatFromInt(i)) * 0.125;
-        // exponential sweep: 1.0 .. ~1.04e7 covering >7 decades
-        int_buf[i] = @floatCast(@exp(@as(f64, @floatFromInt(i)) * (16.0 / @as(f64, n))));
+    var mz: [n]f64 = undefined;
+    var intensity: [n]f32 = undefined;
+    for (&mz, &intensity, 0..) |*m, *v, i| {
+        m.* = 100.0 + @as(f64, @floatFromInt(i)) * 0.125;
+        v.* = @floatCast(@exp(@as(f64, @floatFromInt(i)) * (16.0 / @as(f64, n))));
     }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 0.0, .ms_level = 1, .precursor_mz = 0.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 0.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
     };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = 16384 });
-    defer std.testing.allocator.free(encoded);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    var max_rel_error: f64 = 0.0;
-    for (0..n) |i| {
-        const orig = @as(f64, int_buf[i]);
-        const got = @as(f64, decoded[0].intensity[i]);
-        const rel = if (orig == 0.0) @abs(got) else @abs(got - orig) / orig;
-        if (rel > max_rel_error) max_rel_error = rel;
-    }
-
-    // The largest observed relative error in this selected range stays below 0.1%.
-    if (max_rel_error >= 0.001) {
-        std.debug.print("worst-case intensity rel error {d:.6} >= 0.001 (0.1%)\n", .{max_rel_error});
-        return error.TestExpectedLessThan;
+    const bytes = try encodeBlock(gpa, &spectra, .{ .mode = .lossy });
+    defer gpa.free(bytes);
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    const decoded = try decoder.decode(bytes);
+    for (intensity, decoded.columns.intensity) |before, after| {
+        const relative = @abs(@as(f64, after) - before) / before;
+        try std.testing.expect(relative < 0.001);
     }
 }
 
-test "split-exponent: wide-range intensities activate split path and round-trip bit-exact" {
-    // 40 peaks cycling through 8 intensity values spanning ~6 decades (2^9..2^28).
-    // With 5-bit exponent FOR and the 13-byte overhead, split (158 bytes) < raw (160 bytes),
-    // so flag_split_exponent must be set and the round-trip must be bit-exact.
-    const intensity_levels = [8]f32{
-        512.0, // 2^9,  biased exp = 136
-        4096.0, // 2^12, biased exp = 139
-        32768.0, // 2^15, biased exp = 142
-        262144.0, // 2^18, biased exp = 145
-        2097152.0, // 2^21, biased exp = 148
-        16777216.0, // 2^24, biased exp = 151
-        134217728.0, // 2^27, biased exp = 154
-        268435456.0, // 2^28, biased exp = 155
-    };
-    var mz_buf: [40]f64 = undefined;
-    var int_buf: [40]f32 = undefined;
-    for (0..40) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(400 + i)); // 400.0 .. 439.0, all f32-exact integers
-        int_buf[i] = intensity_levels[i % 8];
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    // Split-exponent flag must be set; raw flag must NOT be set.
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    // Bit-exact round-trip: every intensity must match exactly.
-    try std.testing.expectEqualSlices(f32, int_buf[0..], decoded[0].intensity);
-}
-
-test "split-exponent: degenerate small spectrum falls back to raw f32" {
-    // 5 peaks all at the same intensity (exponent range = 0, bit_width = 0).
-    // split_bytes = 13 + 0 + 3*5 = 28 > raw_bytes = 4*5 = 20 → fallback to raw f32.
-    var mz_buf = [_]f64{ 100.0, 200.0, 300.0, 400.0, 500.0 };
-    var int_buf = [_]f32{ 1000.0, 1000.0, 1000.0, 1000.0, 1000.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    // Dry-run gate must have chosen raw f32 — split flag must NOT be set.
-    try std.testing.expect((header.flags & block.flag_split_exponent) == 0);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) != 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    try std.testing.expectEqualSlices(f32, int_buf[0..], decoded[0].intensity);
-}
-
-test "[integration] - [block entropy]: activates on structured m/z and exponent streams" {
-    const peak_count = 8192;
-    const mz = try std.testing.allocator.alloc(f64, peak_count);
-    defer std.testing.allocator.free(mz);
-    const intensity = try std.testing.allocator.alloc(f32, peak_count);
-    defer std.testing.allocator.free(intensity);
-
-    var current_mz: f64 = 100.0;
-    for (0..peak_count) |idx| {
-        current_mz += if ((idx & 1) == 0) 0.000000001 else 0.000000002;
-        mz[idx] = current_mz;
-        const noisy_low_bytes = @as(u32, @truncate((idx *% 2_654_435_761) & 0x00ff_ffff));
-        const top_byte: u32 = if ((idx & 1) == 0) 0x44 else 0x45;
-        intensity[idx] = @bitCast((top_byte << 24) | noisy_low_bytes);
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz, .intensity = intensity },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_rans_mz) != 0);
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-    try std.testing.expect((header.flags & block.flag_rans_intensity) != 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    try expectMzBits(mz, decoded[0].mz);
-    try std.testing.expectEqualSlices(f32, intensity, decoded[0].intensity);
-}
-
-test "[integration] - [block thresholds]: keeps separate m/z and intensity rANS controls" {
-    const peak_count = 8192;
-    const mz = try std.testing.allocator.alloc(f64, peak_count);
-    defer std.testing.allocator.free(mz);
-    const intensity = try std.testing.allocator.alloc(f32, peak_count);
-    defer std.testing.allocator.free(intensity);
-
-    var current_mz: f64 = 100.0;
-    for (0..peak_count) |idx| {
-        current_mz += if ((idx & 1) == 0) 0.000000001 else 0.000000002;
-        mz[idx] = current_mz;
-        const noisy_low_bytes = @as(u32, @truncate((idx *% 2_654_435_761) & 0x00ff_ffff));
-        const top_byte: u32 = if ((idx & 1) == 0) 0x44 else 0x45;
-        intensity[idx] = @bitCast((top_byte << 24) | noisy_low_bytes);
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz, .intensity = intensity },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{
-        .mode = .lossless,
-        .mz_rans_min_gain_percent = 5,
-        .intensity_rans_min_gain_percent = 20,
-    });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_rans_mz) != 0);
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try expectMzBits(mz, decoded[0].mz);
-    try std.testing.expectEqualSlices(f32, intensity, decoded[0].intensity);
-}
-
-test "split-exponent: zero FOR bit-width still activates split when block is large enough" {
-    // 20 peaks all at the same intensity (exponent range = 0, bit_width = 0).
-    // split_bytes = 13 + 0 + 3*20 = 73 < raw_bytes = 4*20 = 80 → split wins.
-    // The zero-length FOR exponent payload exercises the empty-payload code path
-    // in both encoder and decoder. This mirrors split_exp_degenerate.bin.
-    var mz_buf: [20]f64 = undefined;
-    var int_buf: [20]f32 = undefined;
-    for (0..20) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(500 + i));
-        // All same intensity → biased exponent = 140 (2^13)
-        int_buf[i] = 8192.0;
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    // Split must activate (20 peaks pushes it over the edge).
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) == 0);
-    // Zero range → zero-length FOR payload, so rANS on exponent stream
-    // is never attempted (raw.len == 0 short-circuits in maybeEncodeRansAlloc).
-    try std.testing.expect((header.flags & block.flag_rans_intensity) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    // Every intensity must reconstruct exactly from base exponent alone.
-    try std.testing.expectEqualSlices(f32, int_buf[0..], decoded[0].intensity);
-}
-
-test "split-exponent: narrow range with 2 exponent levels activates split and round-trips" {
-    // 40 peaks with biased exponents 143 (2^16) and 144 (2^17) only.
-    // FOR bit_width = 1; split_bytes = 13 + ceil(1*40/8) + 3*40 = 13 + 5 + 120 = 138.
-    // raw_bytes = 4*40 = 160 → split wins by 22 bytes. Mirrors split_exp_narrow.bin.
-    var mz_buf: [40]f64 = undefined;
-    var int_buf: [40]f32 = undefined;
-    for (0..40) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(400 + i));
-        // Alternate between biased exponent 143 (65536.0) and 144 (131072.0).
-        int_buf[i] = if (i % 2 == 0) @as(f32, 65536.0) else @as(f32, 131072.0);
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    try std.testing.expectEqualSlices(f32, int_buf[0..], decoded[0].intensity);
-}
-
-test "split-exponent: split_plain mode activates when rANS gain is below threshold" {
-    // 32 peaks with moderate intensity range (3 exponent levels).
-    // Split wins but rANS is suppressed via min_gain_percent = 99.
-    // Assert flag_split_exponent is set, flag_rans_intensity is NOT set.
-    var mz_buf: [32]f64 = undefined;
-    var int_buf: [32]f32 = undefined;
-    for (0..32) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(300 + i));
-        // Three exponent levels: 2^14 (16384), 2^15 (32768), 2^16 (65536).
-        int_buf[i] = switch (i % 3) {
-            0 => @as(f32, 16384.0),
-            1 => @as(f32, 32768.0),
-            else => @as(f32, 65536.0),
-        };
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{
-        .mode = .lossless,
-        .intensity_rans_min_gain_percent = 99,
-    });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) == 0);
-    // rANS must NOT activate because the gain threshold is too high.
-    try std.testing.expect((header.flags & block.flag_rans_intensity) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    try std.testing.expectEqualSlices(f32, int_buf[0..], decoded[0].intensity);
-}
-
-test "lossy intensity activates rANS on structured repeating data" {
-    // 1024 peaks with 4 repeating intensity values → FOR output has repeating
-    // byte patterns that rANS compresses below the 12% gain threshold.
-    var mz_buf: [1024]f64 = undefined;
-    var int_buf: [1024]f32 = undefined;
-    const levels = [_]f32{ 1.0, 10.0, 100.0, 1000.0 };
-    for (0..1024) |i| {
-        mz_buf[i] = @as(f64, @floatFromInt(100 + i));
-        int_buf[i] = levels[i % 4];
-    }
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = 16384 });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    // rANS must activate on the intensity FOR payload.
-    try std.testing.expect((header.flags & block.flag_rans_intensity) != 0);
-    try std.testing.expect((header.flags & block.flag_lossless_intensity_raw) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    for (int_buf[0..], decoded[0].intensity) |exp, act| {
-        if (exp == 0.0) {
-            try std.testing.expectEqual(@as(f32, 0.0), act);
-        } else {
-            try std.testing.expectApproxEqRel(exp, act, 0.02);
-        }
-    }
-}
-
-test "non-monotonic rt_seconds falls back to raw encoding and round-trips" {
-    var mz_buf = [_]f64{ 500.0, 501.0 };
-    var int_buf = [_]f32{ 10.0, 20.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 3.0, .ms_level = 2, .precursor_mz = 400.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-        .{ .scan_id = 2, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 401.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-        .{ .scan_id = 3, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 402.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_delta_rt) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 3), decoded.len);
-    try std.testing.expectEqual(@as(f32, 3.0), decoded[0].rt_seconds);
-    try std.testing.expectEqual(@as(f32, 1.0), decoded[1].rt_seconds);
-    try std.testing.expectEqual(@as(f32, 2.0), decoded[2].rt_seconds);
-}
-
-test "non-monotonic scan_id falls back to raw encoding and round-trips" {
-    var mz_buf = [_]f64{ 300.0, 301.0 };
-    var int_buf = [_]f32{ 10.0, 20.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 200, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-        .{ .scan_id = 100, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 501.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-        .{ .scan_id = 150, .rt_seconds = 3.0, .ms_level = 2, .precursor_mz = 502.0, .mz = mz_buf[0..], .intensity = int_buf[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_delta_scan_id) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 3), decoded.len);
-    try std.testing.expectEqual(@as(u32, 200), decoded[0].scan_id);
-    try std.testing.expectEqual(@as(u32, 100), decoded[1].scan_id);
-    try std.testing.expectEqual(@as(u32, 150), decoded[2].scan_id);
-}
-
-test "block encoding rejects mismatched m/z and intensity array lengths" {
-    var mz = [_]f64{ 100.0, 200.0 };
-    var intensity = [_]f32{10.0};
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-
-    try std.testing.expectError(error.MismatchedPeakArrays, block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless }));
-}
-
-test "packedByteLen rejects multiplicative overflow" {
-    try std.testing.expectError(error.Overflow, block.packedByteLen(255, std.math.maxInt(usize)));
-}
-
-test "lossy block encoding rejects intensity quant of zero" {
-    var mz = [_]f64{ 100.0, 200.0 };
-    var intensity = [_]f32{ 10.0, 20.0 };
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-
-    try std.testing.expectError(error.InvalidQuantFactor, block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy, .intensity_quant = 0 }));
-}
-
-test "block encoding rejects empty spectra array" {
-    const spectra = [_]binary_reader.RawSpectrum{};
-    try std.testing.expectError(error.EmptyBlock, block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless }));
-}
-
-test "[failure] - [scan ID decode]: rejects a delta base above u32" {
-    // A packed scan-ID base outside u32 must fail instead of wrapping.
-    var mz = [_]f64{ 100.0, 200.0 };
-    var intensity = [_]f32{ 1.0, 2.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz[0..], .intensity = intensity[0..] },
-        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 301.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_delta_scan_id) != 0);
-
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-
-    // The packed scan-ID base starts at payload[1].
-    const overflow_base: u64 = @as(u64, std.math.maxInt(u32)) + 1;
-    std.mem.writeInt(u64, corrupted[block.header_len + 1 ..][0..8], overflow_base, .little);
-    resealBlock(corrupted);
-
-    try std.testing.expectError(error.Overflow, block.decodeBlock(std.testing.allocator, corrupted));
-}
-
-test "decodeBlock rejects mz bit_width above 64" {
-    var mz = [_]f64{ 100.0, 200.0 };
-    var intensity = [_]f32{ 1.0, 2.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-    // mz_bit_width is header byte 16; the header's own checks come before the checksum.
-    corrupted[16] = 65;
-
-    try std.testing.expectError(error.InvalidBitWidth, block.decodeBlock(std.testing.allocator, corrupted));
-}
-
-test "[integration] - [lossless RT]: preserves signed zero bit patterns" {
-    var mz_a = [_]f64{100.0};
-    var intensity_a = [_]f32{1.0};
-    var mz_b = [_]f64{200.0};
-    var intensity_b = [_]f32{2.0};
-
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = -0.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz_a[0..], .intensity = intensity_a[0..] },
-        .{ .scan_id = 2, .rt_seconds = 0.0, .ms_level = 2, .precursor_mz = 301.0, .mz = mz_b[0..], .intensity = intensity_b[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_delta_rt) == 0);
-
-    const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-    defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-
-    try std.testing.expectEqual(@as(usize, 2), decoded.len);
-    try std.testing.expectEqual(
-        @as(u32, @bitCast(@as(f32, -0.0))),
-        @as(u32, @bitCast(decoded[0].rt_seconds)),
-    );
-    try std.testing.expectEqual(
-        @as(u32, @bitCast(@as(f32, 0.0))),
-        @as(u32, @bitCast(decoded[1].rt_seconds)),
-    );
-}
-
-test "[failure] - [block header]: rejects a decoded-size mismatch before allocation" {
-    var mz = [_]f64{ 100.0, 200.0 };
-    var intensity = [_]f32{ 1.0, 2.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 300.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-
-    std.mem.writeInt(u32, corrupted[32..36], 0xDEAD_BEEF, .little);
-
-    try std.testing.expectError(
-        error.DecompressedBytesMismatch,
-        block.decodeBlockWithScratch(
-            std.testing.failing_allocator,
-            std.testing.failing_allocator,
-            corrupted,
-        ),
-    );
-}
-
-test "[failure] - [block flags]: rejects conflicting exact m/z flags" {
+test "[edge] - [block spectra]: keeps falling ids and times, and signed zeros" {
     var mz = [_]f64{ 100.0, 101.0 };
     var intensity = [_]f32{ 1.0, 2.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz[0..], .intensity = intensity[0..] },
+    const spectra = [_]RawSpectrum{
+        .{ .scan_id = 200, .rt_seconds = 3.0, .ms_level = 2, .precursor_mz = -0.0, .mz = &mz, .intensity = &intensity },
+        .{ .scan_id = 0, .rt_seconds = -0.0, .ms_level = 2, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
+        .{ .scan_id = 0xffff_ffff, .rt_seconds = 0.0, .ms_level = 2, .precursor_mz = std.math.nan(f64), .mz = &mz, .intensity = &intensity },
     };
+    _ = try expectRoundTrip(&spectra, .{});
+    _ = try expectRoundTrip(&spectra, .{ .mode = .lossy });
 
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-    corrupted[3] |= block.flag_lossless_mz_f64;
-
-    try std.testing.expectError(error.InvalidBlockFlags, block.decodeBlock(std.testing.allocator, corrupted));
+    // Places are the file's to judge, so a block keeps any.
+    var encoder: block.Encoder = try .init(gpa);
+    defer encoder.deinit();
+    var decoder: block.Decoder = try .init(gpa);
+    defer decoder.deinit();
+    const any = [_]u32{ 7, 0, 0xffff_ffff };
+    const encoded = try encoder.encode(&spectra, &any, .{});
+    try std.testing.expectEqualSlices(u32, &any, (try decoder.decode(encoded.bytes)).columns.indices);
 }
 
-test "decodeBlock rejects truncated first-peak-split mz body" {
-    var mz = [_]f64{ 100.0, 101.0, 102.0 };
-    var intensity = [_]f32{ 1.0, 2.0, 3.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz[0..], .intensity = intensity[0..] },
-    };
+test "[edge] - [block limits]: holds a full block of spectra and a spectrum of every peak" {
+    const spectra = try gpa.alloc(RawSpectrum, block.max_block_spectra + 1);
+    defer gpa.free(spectra);
+    for (spectra, 0..) |*s, i| s.* = .{ .scan_id = @intCast(i), .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 0.0, .mz = &.{}, .intensity = &.{} };
+    _ = try expectRoundTrip(spectra[0..block.max_block_spectra], .{});
+    try std.testing.expectError(error.BlockResourceLimit, encodeBlock(gpa, spectra, .{}));
 
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    const truncated = try std.testing.allocator.dupe(u8, encoded[0 .. block.header_len + header.payload_bytes - 1]);
-    defer std.testing.allocator.free(truncated);
-    std.mem.writeInt(u32, truncated[28..32], header.payload_bytes - 1, .little);
-    // Payload bytes changed without resealing CRC: fail closed (checksum before structural parse).
-    try std.testing.expectError(error.ChecksumMismatch, block.decodeBlock(std.testing.allocator, truncated));
+    const mz = try gpa.alloc(f64, block.max_block_peaks + 1);
+    defer gpa.free(mz);
+    const intensity = try gpa.alloc(f32, block.max_block_peaks + 1);
+    defer gpa.free(intensity);
+    for (mz, intensity, 0..) |*m, *v, i| {
+        m.* = 100.0 + 0.001 * @as(f64, @floatFromInt(i));
+        v.* = @floatFromInt(i % 3);
+    }
+    spectra[0].mz = mz[0..block.max_block_peaks];
+    spectra[0].intensity = intensity[0..block.max_block_peaks];
+    _ = try expectRoundTrip(spectra[0..1], .{ .mode = .lossy });
+    spectra[0].mz = mz;
+    spectra[0].intensity = intensity;
+    try std.testing.expectError(error.BlockResourceLimit, encodeBlock(gpa, spectra[0..1], .{}));
 }
 
-test "decodeBlock rejects first_count mismatch on first-peak-split layout" {
-    // Non-monotonic scan/RT forces raw meta so the m/z body offset is fixed.
-    var mz_a = [_]f64{ 100.0, 101.0 };
-    var intensity_a = [_]f32{ 1.0, 2.0 };
-    var mz_b = [_]f64{ 200.0, 201.0 };
-    var intensity_b = [_]f32{ 3.0, 4.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 20, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz_a[0..], .intensity = intensity_a[0..] },
-        .{ .scan_id = 10, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 501.0, .mz = mz_b[0..], .intensity = intensity_b[0..] },
+// --- Rejected input ---
+
+test "[failure] - [block writer]: refuses spectra and options outside its domain" {
+    var mz = [_]f64{ 100.0, 200.0 };
+    var intensity = [_]f32{ 1.0, 2.0 };
+    var spectra = [_]RawSpectrum{
+        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz, .intensity = &intensity },
+        .{ .scan_id = 2, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz, .intensity = &intensity },
     };
-
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(encoded);
-
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_delta_scan_id) == 0);
-    try std.testing.expect((header.flags & block.flag_delta_rt) == 0);
-
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-
-    // payload: raw scan(8) + raw rt(8) + precursor(16) + peaks(8) + mz_base(8) + mz_len(4) + first_count
-    const first_count_off = block.header_len + 8 + 8 + 16 + 8 + 8 + 4;
-    std.mem.writeInt(u32, corrupted[first_count_off .. first_count_off + 4][0..4], 1, .little);
-    resealBlock(corrupted);
-
-    try std.testing.expectError(error.InvalidFirstCount, block.decodeBlock(std.testing.allocator, corrupted));
+    try std.testing.expectError(error.EmptyBlock, encodeBlock(gpa, &.{}, .{}));
+    try std.testing.expectError(error.InvalidScaleFactor, encodeBlock(gpa, &spectra, .{ .mode = .lossy, .mz_scale_factor = 0 }));
+    try std.testing.expectError(error.InvalidQuantFactor, encodeBlock(gpa, &spectra, .{ .mode = .lossy, .intensity_quant = 0 }));
+    spectra[1].ms_level = 1;
+    try std.testing.expectError(error.MixedMsLevel, encodeBlock(gpa, &spectra, .{}));
+    spectra[1].ms_level = 3;
+    try std.testing.expectError(error.UnsupportedMsLevel, encodeBlock(gpa, spectra[1..], .{}));
+    spectra[1].ms_level = 2;
+    spectra[1].intensity = intensity[0..1];
+    try std.testing.expectError(error.MismatchedPeakArrays, encodeBlock(gpa, &spectra, .{}));
 }
 
-test "[failure] - [exact f64 m/z]: rejects malformed per-spectrum FOR metadata" {
-    var mz = [_]f64{ 100.0000000001, 100.1000000002, 100.3000000003 };
-    var intensity = [_]f32{ 1.0, 2.0, 3.0 };
-    const spectra = [_]binary_reader.RawSpectrum{.{
-        .scan_id = 1,
-        .rt_seconds = 1.0,
-        .ms_level = 2,
-        .precursor_mz = 500.0,
-        .mz = &mz,
-        .intensity = &intensity,
-    }};
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{
-        .mode = .lossless,
-        .mz_rans_min_gain_percent = 99,
-    });
-    defer std.testing.allocator.free(encoded);
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_lossless_mz_f64) != 0);
-    try std.testing.expectEqual(@as(u8, 0b0000_0010), encoded[3] & 0b0000_0010);
-
-    const breakdown = try block.inspectBlockByteBreakdown(encoded);
-    const mz_section_offset = block.header_len + breakdown.scan_id_bytes + breakdown.rt_bytes +
-        breakdown.precursor_bytes + breakdown.peak_count_bytes;
-    const group_count_offset = mz_section_offset + @sizeOf(u64) + @sizeOf(u32) + 5 + @sizeOf(u64);
-
-    const bad_count = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(bad_count);
-    std.mem.writeInt(u32, bad_count[group_count_offset..][0..@sizeOf(u32)], 2, .little);
-    resealBlock(bad_count);
-    try std.testing.expectError(
-        error.InvalidMzPayload,
-        block.decodeBlock(std.testing.allocator, bad_count),
-    );
-
-    const bad_width = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(bad_width);
-    bad_width[group_count_offset + @sizeOf(u32)] = 65;
-    resealBlock(bad_width);
-    try std.testing.expectError(
-        error.InvalidBitWidth,
-        block.decodeBlock(std.testing.allocator, bad_width),
-    );
-
-    const bad_base = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(bad_base);
-    std.mem.writeInt(
-        u64,
-        bad_base[group_count_offset + @sizeOf(u32) + @sizeOf(u8) ..][0..@sizeOf(u64)],
-        std.math.maxInt(u64),
-        .little,
-    );
-    resealBlock(bad_base);
-    try std.testing.expectError(
-        error.Overflow,
-        block.decodeBlock(std.testing.allocator, bad_base),
-    );
-
-    const bad_length = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(bad_length);
-    const mz_length_offset = mz_section_offset + @sizeOf(u64);
-    const mz_length = std.mem.readInt(
-        u32,
-        bad_length[mz_length_offset..][0..@sizeOf(u32)],
-        .little,
-    );
-    std.mem.writeInt(
-        u32,
-        bad_length[mz_length_offset..][0..@sizeOf(u32)],
-        mz_length - 1,
-        .little,
-    );
-    resealBlock(bad_length);
-    try std.testing.expectError(
-        error.InvalidMzPayload,
-        block.decodeBlock(std.testing.allocator, bad_length),
-    );
-}
-
-test "lossless and lossy encode both use first-peak-split by default" {
-    var mz = [_]f64{ 100.0, 101.0, 102.0 };
-    var intensity = [_]f32{ 1.0, 2.0, 3.0 };
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = mz[0..], .intensity = intensity[0..] },
+test "[failure] - [m/z input]: refuses what a mode cannot represent, at every place" {
+    const Case = struct { value: f64, lossless: ?anyerror, lossy: ?anyerror };
+    const cases = [_]Case{
+        .{ .value = -0.0, .lossless = error.InvalidMz, .lossy = null },
+        .{ .value = -1.0, .lossless = error.InvalidMz, .lossy = error.NegativeMz },
+        .{ .value = std.math.nan(f64), .lossless = error.InvalidMz, .lossy = error.InvalidMz },
+        .{ .value = std.math.inf(f64), .lossless = error.InvalidMz, .lossy = error.InvalidMz },
+        .{ .value = 0.0, .lossless = null, .lossy = null },
+        // Falls, but within one lossy code.
+        .{ .value = 99.9999999, .lossless = error.NonMonotonicInput, .lossy = null },
+        .{ .value = 99.9, .lossless = error.NonMonotonicInput, .lossy = error.NonMonotonicInput },
     };
-
-    const lossless = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-    defer std.testing.allocator.free(lossless);
-    const lossy = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
-    defer std.testing.allocator.free(lossy);
-
-    const lossless_decoded = try block.decodeBlock(std.testing.allocator, lossless);
-    defer binary_reader.freeSpectra(std.testing.allocator, lossless_decoded);
-    const lossy_decoded = try block.decodeBlock(std.testing.allocator, lossy);
-    defer binary_reader.freeSpectra(std.testing.allocator, lossy_decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), lossless_decoded.len);
-    try std.testing.expectEqual(@as(usize, 1), lossy_decoded.len);
-    try std.testing.expectEqualSlices(f64, mz[0..], lossless_decoded[0].mz);
-}
-
-test "[property] - [lossless intensity]: preserves every top-byte domain" {
-    const low_bits = [_]u32{
-        0x000000,
-        0x000001,
-        0x7fffff,
-        0x800000,
-        0x800001,
-        0xffffff,
-        0x001234,
-        0x400000,
-    };
-    var mz: [20]f64 = undefined;
-    for (&mz, 0..) |*value, idx| value.* = @floatFromInt(100 + idx);
-
-    for (0..256) |top_byte| {
-        var intensity: [20]f32 = undefined;
-        for (&intensity, 0..) |*value, idx| {
-            const bits = (@as(u32, @intCast(top_byte)) << 24) | low_bits[idx % low_bits.len];
-            value.* = @bitCast(bits);
-        }
-        const spectra = [_]binary_reader.RawSpectrum{
+    var intensity: [11]f32 = @splat(1.0);
+    for (cases) |case| for (0..11) |place| {
+        // Zeros up to a small value, and equal values up to one that falls.
+        const small = @abs(case.value) <= 1.0 or !std.math.isFinite(case.value);
+        if (!small and place == 0) continue;
+        var mz: [11]f64 = @splat(100.0);
+        if (small) @memset(mz[0..place], 0.0);
+        mz[place] = case.value;
+        if (case.value < 100.0 and !small) @memset(mz[place..], case.value);
+        const spectra = [_]RawSpectrum{
             .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz, .intensity = &intensity },
         };
+        errdefer std.debug.print("{d} at {d}\n", .{ case.value, place });
+        for ([_]?anyerror{ case.lossless, case.lossy }, [_]block.Mode{ .lossless, .lossy }) |refusal, mode| {
+            if (refusal) |expected| {
+                try std.testing.expectError(expected, encodeBlock(gpa, &spectra, .{ .mode = mode }));
+            } else _ = try expectRoundTrip(&spectra, .{ .mode = mode });
+        }
+    };
+}
 
-        const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossless });
-        defer std.testing.allocator.free(encoded);
-        const header = try block.parseHeader(encoded);
-        try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
+test "[edge] - [lossy m/z]: keeps values too large for a code as they are" {
+    var intensity = [_]f32{ 1.5, 2.5, 3.5 };
+    var large = [_]f64{ 100.1, 200.2, 1e10 };
+    var spectrum: RawSpectrum = .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 0.0, .mz = &large, .intensity = &intensity };
+    const header = try expectRoundTrip(&.{spectrum}, .{ .mode = .lossy });
+    try std.testing.expectEqual(block.MzValues.f64_bits, header.mz_values);
 
-        const decoded = try block.decodeBlock(std.testing.allocator, encoded);
-        defer binary_reader.freeSpectra(std.testing.allocator, decoded);
-        try expectIntensityBits(&intensity, decoded[0].intensity);
+    // Out of order they cannot be kept.
+    var falling = [_]f64{ 100.1, 1e10, 200.2 };
+    spectrum.mz = &falling;
+    try std.testing.expectError(error.Overflow, encodeBlock(gpa, &.{spectrum}, .{ .mode = .lossy }));
+}
+
+test "[failure] - [lossy intensity]: refuses values that are not finite" {
+    var mz = [_]f64{ 100.0, 200.0 };
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |value| {
+        var intensity = [_]f32{ 1.5, value };
+        const spectra = [_]RawSpectrum{
+            .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
+        };
+        try std.testing.expectError(error.InvalidIntensity, encodeBlock(gpa, &spectra, .{ .mode = .lossy }));
+        _ = try expectRoundTrip(&spectra, .{});
     }
 }
 
-test "[failure] - [lossless intensity]: cleans up every induced allocation failure" {
-    try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
-        losslessIntensityAllocationRoundTrip,
-        .{},
-    );
+fn roundTripWith(allocator: Allocator, spectra: []const RawSpectrum, mode: block.Mode) !void {
+    const bytes = try encodeBlock(allocator, spectra, .{ .mode = mode });
+    defer allocator.free(bytes);
+    var decoder: block.Decoder = try .init(allocator);
+    defer decoder.deinit();
+    try expectDecoded(spectra, try decoder.decode(bytes));
 }
 
-test "[failure] - [lossless intensity]: rejects malformed exponent payloads" {
-    var mz: [40]f64 = undefined;
-    var intensity: [40]f32 = undefined;
-    for (&mz, &intensity, 0..) |*mz_value, *intensity_value, idx| {
-        mz_value.* = @floatFromInt(100 + idx);
-        intensity_value.* = if ((idx & 1) == 0) 65_536.0 else 131_072.0;
-    }
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 2, .precursor_mz = 500.0, .mz = &mz, .intensity = &intensity },
-    };
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{
-        .mode = .lossless,
-        .intensity_rans_min_gain_percent = 99,
-    });
-    defer std.testing.allocator.free(encoded);
-    const header = try block.parseHeader(encoded);
-    try std.testing.expect((header.flags & block.flag_split_exponent) != 0);
-    try std.testing.expect((header.flags & block.flag_rans_intensity) == 0);
-    const intensity_offset = try intensitySectionOffset(encoded);
-
-    const invalid_width = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(invalid_width);
-    invalid_width[intensity_offset] = 65;
-    resealBlock(invalid_width);
-    try std.testing.expectError(
-        error.InvalidBitWidth,
-        block.decodeBlock(std.testing.allocator, invalid_width),
-    );
-
-    const short_packed = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(short_packed);
-    std.mem.writeInt(u32, short_packed[intensity_offset + 9 ..][0..4], 0, .little);
-    resealBlock(short_packed);
-    try std.testing.expectError(
-        error.UnexpectedEndOfStream,
-        block.decodeBlock(std.testing.allocator, short_packed),
-    );
-
-    const overflow = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(overflow);
-    std.mem.writeInt(u64, overflow[intensity_offset + 1 ..][0..8], std.math.maxInt(u64), .little);
-    overflow[intensity_offset + 13] |= 1;
-    resealBlock(overflow);
-    try std.testing.expectError(
-        error.IntensityOverflow,
-        block.decodeBlock(std.testing.allocator, overflow),
-    );
-}
-
-test "[failure] - [block header fields]: rejects invalid mode combinations" {
-    const valid = validLosslessHeader();
-    try block.validateBlockHeaderResources(valid);
-
-    var header = valid;
-    header.flags |= block.flag_split_exponent;
-    try std.testing.expectError(error.InvalidBlockFlags, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.flags &= ~block.flag_lossless_intensity_raw;
-    try std.testing.expectError(error.InvalidBlockFlags, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.mz_scale_factor = 1;
-    try std.testing.expectError(error.InvalidBlockHeader, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.intensity_quant = 1;
-    try std.testing.expectError(error.InvalidBlockHeader, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.mz_bit_width = 33;
-    try std.testing.expectError(error.InvalidBitWidth, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.flags &= ~block.flag_lossless_mz_f32;
-    header.flags |= block.flag_lossless_mz_f64;
-    header.mz_bit_width = 1;
-    try std.testing.expectError(error.InvalidBlockHeader, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.flags = 0;
-    header.mz_scale_factor = 500_000;
-    header.intensity_quant = 16_384;
-    header.intensity_bit_width = 17;
-    try std.testing.expectError(error.InvalidBitWidth, block.validateBlockHeaderResources(header));
-
-    header = valid;
-    header.flags = 0;
-    header.mz_scale_factor = 500_000;
-    header.intensity_quant = 0;
-    try std.testing.expectError(error.InvalidBlockHeader, block.validateBlockHeaderResources(header));
-}
-
-test "[failure] - [lossy block without peaks]: rejects values in its unused intensity fields" {
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 1.0, .ms_level = 1, .precursor_mz = 0.0, .mz = &.{}, .intensity = &.{} },
-    };
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
-    defer std.testing.allocator.free(encoded);
-    binary_reader.freeSpectra(std.testing.allocator, try block.decodeBlock(std.testing.allocator, encoded));
-
-    // Header bytes 14 and 18 hold the intensity scale and 17 the FOR width. The payload ends in
-    // the u16 FOR base and the length of an empty FOR payload.
-    const cases = [_]struct { at: usize, expected: anyerror }{
-        .{ .at = 14, .expected = error.InvalidBlockHeader },
-        .{ .at = 17, .expected = error.InvalidBlockHeader },
-        .{ .at = 18, .expected = error.InvalidBlockHeader },
-        .{ .at = encoded.len - 6, .expected = error.InvalidIntensityPayload },
-    };
-    for (cases) |case| {
-        encoded[case.at] ^= 1;
-        defer encoded[case.at] ^= 1;
-        resealBlock(encoded);
-        try std.testing.expectError(case.expected, block.decodeBlock(std.testing.allocator, encoded));
+test "[failure] - [block codec]: cleans up after every failed allocation" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(3);
+    for ([_]Shape{ .frequency, .shared_grid, .centroid_f64 }) |shape| {
+        const spectra = try arena.allocator().alloc(RawSpectrum, 3);
+        for (spectra, 0..) |*s, i| s.* = try makeSpectrum(arena.allocator(), prng.random(), shape, i, 150);
+        for ([_]block.Mode{ .lossless, .lossy }) |mode| {
+            try std.testing.checkAllAllocationFailures(gpa, roundTripWith, .{ spectra, mode });
+        }
     }
 }
 
-test "[failure] - [empty rANS streams]: rejects flags without encoded bytes" {
-    var mz = [_]f64{ 100.0, 101.0, 102.0 };
-    var intensity = [_]f32{ 1.0, 1.0, 1.0 };
-    const spectra = [_]binary_reader.RawSpectrum{.{
-        .scan_id = 1,
-        .rt_seconds = 1.0,
-        .ms_level = 1,
-        .precursor_mz = 0.0,
-        .mz = &mz,
-        .intensity = &intensity,
-    }};
-
-    const lossless = try block.encodeBlock(std.testing.allocator, &spectra, .{});
-    defer std.testing.allocator.free(lossless);
-    const bad_mz = try std.testing.allocator.dupe(u8, lossless);
-    defer std.testing.allocator.free(bad_mz);
-    bad_mz[3] |= block.flag_rans_mz;
-    resealBlock(bad_mz);
-    try std.testing.expectError(
-        error.InvalidMzPayload,
-        block.decodeBlock(std.testing.allocator, bad_mz),
-    );
-
-    const lossy = try block.encodeBlock(std.testing.allocator, &spectra, .{ .mode = .lossy });
-    defer std.testing.allocator.free(lossy);
-    const bad_intensity = try std.testing.allocator.dupe(u8, lossy);
-    defer std.testing.allocator.free(bad_intensity);
-    bad_intensity[3] |= block.flag_rans_intensity;
-    try std.testing.expectError(
-        error.InvalidBlockFlags,
-        block.decodeBlock(std.testing.allocator, bad_intensity),
-    );
-}
-
-test "[failure] - [block decoded size]: rejects zero and incorrect values" {
-    var header = validLosslessHeader();
-    header.decompressed_bytes = 0;
-    try std.testing.expectError(
-        error.DecompressedBytesMismatch,
-        block.validateBlockHeaderResources(header),
-    );
-
-    header.decompressed_bytes = 27;
-    try std.testing.expectError(
-        error.DecompressedBytesMismatch,
-        block.validateBlockHeaderResources(header),
-    );
-}
-
-test "[failure] - [block RT bounds]: rejects values that disagree with metadata" {
-    var mz = [_]f64{100.0};
-    var intensity = [_]f32{1.0};
-    const spectra = [_]binary_reader.RawSpectrum{
-        .{ .scan_id = 1, .rt_seconds = 2.0, .ms_level = 2, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
-        .{ .scan_id = 2, .rt_seconds = 3.0, .ms_level = 2, .precursor_mz = 0.0, .mz = &mz, .intensity = &intensity },
-    };
-    const encoded = try block.encodeBlock(std.testing.allocator, &spectra, .{});
-    defer std.testing.allocator.free(encoded);
-
-    const corrupted = try std.testing.allocator.dupe(u8, encoded);
-    defer std.testing.allocator.free(corrupted);
-    std.mem.writeInt(u32, corrupted[20..24], @bitCast(@as(f32, 1.0)), .little);
-    resealBlock(corrupted);
-    try std.testing.expectError(
-        error.RtBoundsMismatch,
-        block.decodeBlock(std.testing.allocator, corrupted),
-    );
-}
-
-test "[failure] - [block writer fields]: rejects unsupported level and zero lossy scales" {
-    var empty_mz: [0]f64 = .{};
-    var empty_intensity: [0]f32 = .{};
-    var spectrum = binary_reader.RawSpectrum{
-        .scan_id = 1,
-        .rt_seconds = 1.0,
-        .ms_level = 3,
-        .precursor_mz = 0.0,
-        .mz = &empty_mz,
-        .intensity = &empty_intensity,
-    };
-    try std.testing.expectError(
-        error.UnsupportedMsLevel,
-        block.encodeBlock(std.testing.allocator, &.{spectrum}, .{}),
-    );
-
-    spectrum.ms_level = 1;
-    try std.testing.expectError(
-        error.InvalidScaleFactor,
-        block.encodeBlock(std.testing.allocator, &.{spectrum}, .{
-            .mode = .lossy,
-            .mz_scale_factor = 0,
-        }),
-    );
-    try std.testing.expectError(
-        error.InvalidQuantFactor,
-        block.encodeBlock(std.testing.allocator, &.{spectrum}, .{
-            .mode = .lossy,
-            .intensity_quant = 0,
-        }),
-    );
-}
+// --- Checksum ---
 
 /// Bit-at-a-time CRC-32/ISO-HDLC, independent of every table and instruction path.
 fn crc32Reference(bytes: []const u8) u32 {

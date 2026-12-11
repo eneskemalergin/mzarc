@@ -1,443 +1,255 @@
-//! Shared block types, flag bits, and helpers for encode/decode.
+//! The header, layouts, and limits of a block of a Dump V1 archive.
+//!
+//! A block holds up to 1024 spectra of one MS level by column: the spectra's own values, then
+//! their intensities, then their m/z values. `block_streams.zig` stores the columns' bytes.
 
 const std = @import("std");
-const binary_reader = @import("binary_reader");
-const bitpack = @import("bitpack");
-const rans = @import("rans");
-const crc32 = @import("crc32");
 
-pub const Allocator = std.mem.Allocator;
-
-pub const Mode = enum {
-    lossless,
-    lossy,
-};
+pub const Mode = enum { lossless, lossy };
 
 pub const EncodeOptions = struct {
     mode: Mode = .lossless,
     mz_scale_factor: u32 = 500_000,
-    intensity_quant: u16 = 16384,
-    mz_rans_min_gain_percent: u8 = 5,
-    intensity_rans_min_gain_percent: u8 = 12,
-    verbose_blocks: bool = false,
+    intensity_quant: u16 = 16_384,
 };
 
-/// How a block stores m/z: fixed-point codes (lossy) or the exact f32 or f64 bit patterns.
-pub const MzDomain = enum {
-    lossy_fixed,
-    lossless_f32,
-    lossless_f64,
+pub const header_len = 40;
+/// Where the header keeps the block's checksum, its last field.
+pub const checksum_offset = 36;
+pub const max_block_spectra = 1024;
+pub const max_block_peaks = 524_288;
 
-    pub fn fromFlags(flags: u8) MzDomain {
-        if ((flags & flag_lossless_mz_f32) != 0) return .lossless_f32;
-        if ((flags & flag_lossless_mz_f64) != 0) return .lossless_f64;
-        return .lossy_fixed;
-    }
+/// How a block stores its m/z values: as integers that never decrease within a spectrum.
+pub const MzValues = enum(u4) {
+    /// The bits of f32 values, when every value of the block is one.
+    f32_bits = 0,
+    f64_bits = 1,
+    /// Multiples of 1 / `mz_scale_factor`, in lossy archives.
+    codes = 2,
 };
 
-pub const IntensityEncodingMode = enum {
-    raw_plain,
-    split_plain,
-    split_rans,
-    lossy_plain,
-    lossy_rans,
+pub const MzTransform = enum(u4) {
+    /// Differences from the value before.
+    differences = 0,
+    /// The block's distinct values, and a step through that list for each peak.
+    dictionary = 1,
+    /// A calibration curve for each spectrum, bin numbers, and what is left of each value.
+    curve = 2,
 };
 
-pub const BlockEncodeStats = struct {
-    ms_level: u8,
-    spectrum_count: usize,
-    total_peaks: usize,
-    mz_raw_bytes: usize,
-    mz_stored_bytes: usize,
-    mz_rans_used: bool,
-    mz_estimated_rans_bytes: usize,
-    intensity_raw_f32_bytes: usize,
-    intensity_base_bytes: usize,
-    intensity_stored_bytes: usize,
-    intensity_rans_used: bool,
-    intensity_estimated_rans_bytes: usize,
-    intensity_mode: IntensityEncodingMode,
-    payload_bytes: usize,
+/// How a block stores its intensities. Zeros are stored as runs, so these are the others.
+pub const IntensityValues = enum(u4) {
+    f32_bits = 0,
+    /// Whole numbers, when every value of the block is one.
+    integers = 1,
+    /// Levels of the block's logarithmic scale, in lossy archives.
+    levels = 2,
 };
 
-pub const EncodedBlock = struct {
-    bytes: []u8,
-    stats: BlockEncodeStats,
-
-    pub fn deinit(self: EncodedBlock, allocator: Allocator) void {
-        allocator.free(self.bytes);
-    }
-};
-
-pub const RansCandidate = struct {
-    encoded: ?[]u8,
-    estimated_total_bytes: usize,
-    raw_bytes: usize,
-
-    pub fn storedBytes(self: RansCandidate) usize {
-        if (self.encoded) |encoded| return encoded.len;
-        return self.raw_bytes;
-    }
-
-    pub fn used(self: RansCandidate) bool {
-        return self.encoded != null;
-    }
+pub const IntensityTransform = enum(u4) {
+    none = 0,
+    /// Differences from the value before in the spectrum.
+    differences = 1,
+    /// Differences from the line through the two values before in the same run.
+    line = 2,
 };
 
 pub const BlockHeader = struct {
     spectrum_count: u16,
     ms_level: u8,
-    flags: u8,
     total_peaks: u32,
-    mz_scale_factor: u32,
-    intensity_quant: u16,
-    /// Low 16 bits of lossy intensity `log_max` (f32 bitcast).
-    intensity_log_scale_lo: u16,
-    mz_bit_width: u8,
-    intensity_bit_width: u8,
-    /// High 16 bits of lossy intensity `log_max` (f32 bitcast).
-    intensity_log_scale_hi: u16,
+    /// Zero unless the m/z values are codes.
+    mz_scale_factor: u32 = 0,
+    /// Zero unless the intensities are levels.
+    intensity_quant: u16 = 0,
+    mz_values: MzValues = .f32_bits,
+    mz_transform: MzTransform = .differences,
+    intensity_values: IntensityValues = .f32_bits,
+    intensity_transform: IntensityTransform = .none,
+    /// The largest `log1p` of the block's intensities, which its levels divide.
+    intensity_log_max: f32 = 0,
     rt_min: f32,
     rt_max: f32,
-    payload_bytes: u32,
-    decompressed_bytes: u32,
-    checksum: u32,
+    payload_bytes: u32 = 0,
+    checksum: u32 = 0,
+
+    /// Reads a header and checks that its fields are possible and agree with each other.
+    pub fn read(bytes: []const u8) !BlockHeader {
+        if (bytes.len < header_len) return error.UnexpectedEndOfStream;
+        const header: BlockHeader = .{
+            .spectrum_count = std.mem.readInt(u16, bytes[0..2], .little),
+            .ms_level = bytes[2],
+            .total_peaks = std.mem.readInt(u32, bytes[4..8], .little),
+            .mz_scale_factor = std.mem.readInt(u32, bytes[8..12], .little),
+            .intensity_quant = std.mem.readInt(u16, bytes[12..14], .little),
+            .mz_values = std.enums.fromInt(MzValues, bytes[14] & 0xf) orelse return error.InvalidBlockLayout,
+            .mz_transform = std.enums.fromInt(MzTransform, bytes[14] >> 4) orelse return error.InvalidBlockLayout,
+            .intensity_values = std.enums.fromInt(IntensityValues, bytes[15] & 0xf) orelse return error.InvalidBlockLayout,
+            .intensity_transform = std.enums.fromInt(IntensityTransform, bytes[15] >> 4) orelse return error.InvalidBlockLayout,
+            .intensity_log_max = @bitCast(std.mem.readInt(u32, bytes[16..20], .little)),
+            .rt_min = @bitCast(std.mem.readInt(u32, bytes[20..24], .little)),
+            .rt_max = @bitCast(std.mem.readInt(u32, bytes[24..28], .little)),
+            .payload_bytes = std.mem.readInt(u32, bytes[28..32], .little),
+            .checksum = std.mem.readInt(u32, bytes[checksum_offset..][0..4], .little),
+        };
+        if (bytes[3] != 0) return error.NonzeroReserved;
+        try checkCounts(header.spectrum_count, header.total_peaks);
+        if (header.ms_level != 1 and header.ms_level != 2) return error.UnsupportedMsLevel;
+        if (std.mem.readInt(u32, bytes[32..36], .little) != header.dumpBytes()) return error.DecompressedBytesMismatch;
+        if (header.payload_bytes > maxPayloadBytes(header.spectrum_count, header.total_peaks)) return error.BlockResourceLimit;
+
+        // A curve predicts f64 values.
+        if (header.mz_values == .f32_bits and header.mz_transform == .curve) return error.InvalidBlockLayout;
+        if (header.total_peaks == 0 and (bytes[14] != 0 or bytes[15] != 0)) return error.InvalidBlockLayout;
+        if ((header.mz_values == .codes) != (header.mz_scale_factor != 0)) return error.InvalidBlockHeader;
+        if ((header.intensity_values == .levels) != (header.intensity_quant != 0)) return error.InvalidBlockHeader;
+        const log_max = header.intensity_log_max;
+        if (!std.math.isFinite(log_max) or std.math.signbit(log_max)) return error.InvalidBlockHeader;
+        if (header.intensity_values != .levels and log_max != 0) return error.InvalidBlockHeader;
+        return header;
+    }
+
+    /// Writes every field but the checksum, which covers the finished block.
+    pub fn write(self: BlockHeader, bytes: *[header_len]u8) void {
+        std.mem.writeInt(u16, bytes[0..2], self.spectrum_count, .little);
+        bytes[2] = self.ms_level;
+        bytes[3] = 0;
+        std.mem.writeInt(u32, bytes[4..8], self.total_peaks, .little);
+        std.mem.writeInt(u32, bytes[8..12], self.mz_scale_factor, .little);
+        std.mem.writeInt(u16, bytes[12..14], self.intensity_quant, .little);
+        bytes[14] = @as(u8, @intFromEnum(self.mz_values)) | @as(u8, @intFromEnum(self.mz_transform)) << 4;
+        bytes[15] = @as(u8, @intFromEnum(self.intensity_values)) | @as(u8, @intFromEnum(self.intensity_transform)) << 4;
+        std.mem.writeInt(u32, bytes[16..20], @bitCast(self.intensity_log_max), .little);
+        std.mem.writeInt(u32, bytes[20..24], @bitCast(self.rt_min), .little);
+        std.mem.writeInt(u32, bytes[24..28], @bitCast(self.rt_max), .little);
+        std.mem.writeInt(u32, bytes[28..32], self.payload_bytes, .little);
+        std.mem.writeInt(u32, bytes[32..36], self.dumpBytes(), .little);
+    }
+
+    /// Bytes of the block's spectra as Dump V1 records.
+    fn dumpBytes(self: BlockHeader) u32 {
+        return 28 * @as(u32, self.spectrum_count) + 12 * self.total_peaks;
+    }
+
+    /// Whether the block gives back every value bit for bit.
+    pub fn isExact(self: BlockHeader) bool {
+        return self.mz_values != .codes and self.intensity_values != .levels;
+    }
 };
 
-pub const BlockByteBreakdown = struct {
-    header_bytes: usize,
-    scan_id_bytes: usize,
-    rt_bytes: usize,
-    precursor_bytes: usize,
-    peak_count_bytes: usize,
-    mz_metadata_bytes: usize,
-    mz_payload_bytes: usize,
-    intensity_metadata_bytes: usize,
-    intensity_payload_bytes: usize,
-    total_bytes: usize,
+/// The spectra of a block. The peaks of all spectra lie in a row.
+pub const Columns = struct {
+    /// Where each spectrum stands in the dump, from 0.
+    indices: []const u32,
+    scan_ids: []const u32,
+    rt_seconds: []const f32,
+    precursor_mz: []const f64,
+    peak_counts: []const u32,
+    mz: []f64,
+    intensity: []f32,
 };
 
-pub const flag_lossless_intensity_raw: u8 = 0b0000_0001;
-pub const flag_lossless_mz_f64: u8 = 0b0000_0010;
-pub const flag_split_exponent: u8 = 0b0000_0100;
-pub const flag_lossless_mz_f32: u8 = 0b0000_1000;
-pub const flag_delta_scan_id: u8 = 0b0001_0000;
-pub const flag_delta_rt: u8 = 0b0010_0000;
-pub const flag_rans_mz: u8 = 0b0100_0000;
-pub const flag_rans_intensity: u8 = 0b1000_0000;
-pub const header_len = 40;
-/// Where the header keeps the block's checksum, its last field.
-pub const checksum_offset = 36;
-pub const MAX_BLOCK_SPECTRA: usize = 128;
-pub const MAX_BLOCK_PEAKS: usize = 524_288;
+/// Where a block's bytes went.
+pub const BlockParts = struct {
+    /// Indices, scan ids, retention times, precursors, and peak counts.
+    spectra: usize = 0,
+    intensity: usize = 0,
+    mz: usize = 0,
+};
 
-pub fn logicalBlockBytes(spectrum_count: usize, total_peaks: usize) !usize {
-    return std.math.add(
-        usize,
-        try std.math.mul(usize, spectrum_count, 28),
-        try std.math.mul(usize, total_peaks, 12),
-    );
-}
-
-pub fn maxBlockPayloadBytes(spectrum_count: usize, total_peaks: usize) !usize {
-    const metadata_bytes = try std.math.add(
-        usize,
-        26,
-        try std.math.mul(usize, spectrum_count, 28),
-    );
-    const max_for_bytes = try std.math.mul(usize, total_peaks, @sizeOf(u64));
-    const max_rans_bytes = try rans.maxEncodedLen(max_for_bytes);
-    const group_metadata_bytes = try std.math.add(
-        usize,
-        @sizeOf(u32),
-        try std.math.mul(usize, spectrum_count, @sizeOf(u64) + @sizeOf(u8)),
-    );
-    const first_mz_bytes = try std.math.mul(usize, spectrum_count, @sizeOf(u64));
-    const mz_bytes = try std.math.add(
-        usize,
-        try std.math.add(
-            usize,
-            try std.math.add(usize, 17, group_metadata_bytes),
-            first_mz_bytes,
-        ),
-        max_rans_bytes,
-    );
-    const intensity_bytes = try std.math.add(
-        usize,
-        13,
-        try std.math.add(
-            usize,
-            max_rans_bytes,
-            try std.math.mul(usize, total_peaks, 3),
-        ),
-    );
-    return std.math.add(
-        usize,
-        metadata_bytes,
-        try std.math.add(usize, mz_bytes, intensity_bytes),
-    );
-}
-
-pub fn validateBlockCounts(spectrum_count: usize, total_peaks: usize) !void {
+pub fn checkCounts(spectrum_count: usize, total_peaks: usize) !void {
     if (spectrum_count == 0) return error.EmptyBlock;
-    if (spectrum_count > MAX_BLOCK_SPECTRA or total_peaks > MAX_BLOCK_PEAKS) {
-        return error.BlockResourceLimit;
-    }
+    if (spectrum_count > max_block_spectra or total_peaks > max_block_peaks) return error.BlockResourceLimit;
 }
 
-pub fn validateBlockHeaderResources(header: BlockHeader) !void {
-    try validateBlockCounts(header.spectrum_count, header.total_peaks);
-    if (header.ms_level != 1 and header.ms_level != 2) return error.UnsupportedMsLevel;
-    if (header.mz_bit_width > 64 or header.intensity_bit_width > 64) {
-        return error.InvalidBitWidth;
-    }
+/// A block with this many spectra and this many peaks is long enough. One of small spectra goes
+/// on, because every block pays for its own frequency tables.
+const enough_spectra = 128;
+const enough_peaks = 64 << 10;
 
-    const logical_bytes = try logicalBlockBytes(header.spectrum_count, header.total_peaks);
-    if (logical_bytes > std.math.maxInt(u32)) return error.BlockResourceLimit;
-    if (header.decompressed_bytes != @as(u32, @intCast(logical_bytes))) {
-        return error.DecompressedBytesMismatch;
-    }
-
-    const payload_limit = try maxBlockPayloadBytes(header.spectrum_count, header.total_peaks);
-    if (header.payload_bytes > payload_limit) return error.BlockResourceLimit;
-
-    const mz_exact_flags = header.flags & (flag_lossless_mz_f32 | flag_lossless_mz_f64);
-    if (mz_exact_flags == (flag_lossless_mz_f32 | flag_lossless_mz_f64)) {
-        return error.InvalidBlockFlags;
-    }
-    const raw_intensity = (header.flags & flag_lossless_intensity_raw) != 0;
-    const split_intensity = (header.flags & flag_split_exponent) != 0;
-    if (raw_intensity and split_intensity) return error.InvalidBlockFlags;
-
-    const lossless = mz_exact_flags != 0;
-    if (lossless != (raw_intensity or split_intensity)) return error.InvalidBlockFlags;
-    if (lossless != (header.mz_scale_factor == 0)) return error.InvalidBlockHeader;
-
-    const intensity_log_scale_bits = combineU32(
-        header.intensity_log_scale_lo,
-        header.intensity_log_scale_hi,
-    );
-    if (lossless) {
-        if (header.intensity_quant != 0 or intensity_log_scale_bits != 0) {
-            return error.InvalidBlockHeader;
-        }
-        if (raw_intensity and header.intensity_bit_width != 0) {
-            return error.InvalidBlockHeader;
-        }
-        if (split_intensity and (header.intensity_bit_width > 8 or header.total_peaks == 0)) {
-            return error.InvalidBitWidth;
-        }
-        if ((header.flags & flag_lossless_mz_f32) != 0 and header.mz_bit_width > 32) {
-            return error.InvalidBitWidth;
-        }
-        if ((header.flags & flag_lossless_mz_f64) != 0 and header.mz_bit_width != 0) {
-            return error.InvalidBlockHeader;
-        }
-    } else {
-        const intensity_log_scale: f32 = @bitCast(intensity_log_scale_bits);
-        if (header.mz_scale_factor == 0 or header.intensity_quant == 0) {
-            return error.InvalidBlockHeader;
-        }
-        if (!std.math.isFinite(intensity_log_scale) or intensity_log_scale < 0.0 or
-            (intensity_log_scale == 0.0 and intensity_log_scale_bits != 0))
-        {
-            return error.InvalidBlockHeader;
-        }
-        if (header.intensity_bit_width > 16) return error.InvalidBitWidth;
-        if (header.total_peaks == 0 and (intensity_log_scale_bits != 0 or header.intensity_bit_width != 0)) {
-            return error.InvalidBlockHeader;
-        }
-    }
-
-    if (header.total_peaks == 0 and (header.flags & flag_rans_intensity) != 0) {
-        return error.InvalidBlockFlags;
-    }
-    if (!raw_intensity and header.intensity_bit_width == 0 and
-        (header.flags & flag_rans_intensity) != 0)
-    {
-        return error.InvalidBlockFlags;
-    }
-}
-
-pub fn blockNeedsFlush(
-    spectrum_count: usize,
-    total_peaks: usize,
-    next_peaks: usize,
-    block_size: usize,
-) !bool {
-    if (block_size == 0 or block_size > MAX_BLOCK_SPECTRA) return error.InvalidBlockSize;
-    if (next_peaks > MAX_BLOCK_PEAKS) return error.BlockResourceLimit;
-    const candidate_peaks = try std.math.add(usize, total_peaks, next_peaks);
+/// Whether a block of `spectrum_count` spectra and `total_peaks` peaks ends before a spectrum of
+/// `next_peaks` peaks.
+pub fn blockNeedsFlush(spectrum_count: usize, total_peaks: usize, next_peaks: usize, block_size: usize) !bool {
+    if (block_size == 0 or block_size > max_block_spectra) return error.InvalidBlockSize;
+    if (next_peaks > max_block_peaks) return error.BlockResourceLimit;
     return spectrum_count == block_size or
-        (spectrum_count != 0 and candidate_peaks > MAX_BLOCK_PEAKS);
+        (spectrum_count >= enough_spectra and total_peaks >= enough_peaks) or
+        (spectrum_count != 0 and total_peaks > max_block_peaks - next_peaks);
 }
 
-fn combineU32(low: u16, high: u16) u32 {
-    return @as(u32, low) | (@as(u32, high) << 16);
+/// No block has a longer payload. Even when nothing gets shorter, a peak takes at most 27 bytes
+/// over all columns, a spectrum 51, and the chunks' own bytes stay below the rest.
+pub fn maxPayloadBytes(spectrum_count: usize, total_peaks: usize) usize {
+    return 32 * total_peaks + 64 * spectrum_count + 1024;
 }
 
-pub fn encodeIntensityLogScale(value: f32) struct { low: u16, high: u16 } {
-    const bits: u32 = @bitCast(value);
-    return .{
-        .low = @intCast(bits & 0xffff),
-        .high = @intCast((bits >> 16) & 0xffff),
+/// Zeros and other intensities of a block, as runs in turn.
+///
+/// A spectrum is a sequence of pairs: a run of zeros, then a run of other values. Only the first
+/// run of zeros and the last run of values may be empty. A block without zeros has no pairs
+/// stored; each of its spectra is one run of values.
+pub const Runs = struct {
+    zeros: []const u32,
+    values: []const u32,
+
+    pub const Pair = struct {
+        zeros: usize,
+        values: usize,
+
+        pub fn len(self: Pair) usize {
+            return self.zeros + self.values;
+        }
     };
-}
 
-pub fn decodeIntensityLogScale(header: BlockHeader) f32 {
-    return @bitCast(combineU32(header.intensity_log_scale_lo, header.intensity_log_scale_hi));
-}
+    pub const Iterator = struct {
+        runs: Runs,
+        at: usize = 0,
 
-pub fn appendIntLe(list: *std.ArrayList(u8), allocator: Allocator, comptime T: type, value: T) !void {
-    var buffer: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &buffer, value, .little);
-    try list.appendSlice(allocator, &buffer);
-}
+        /// The next pair of a spectrum that has `left` peaks to go.
+        pub inline fn next(self: *Iterator, left: usize) Pair {
+            if (self.runs.zeros.len == 0) return .{ .zeros = 0, .values = left };
+            defer self.at += 1;
+            return .{ .zeros = self.runs.zeros[self.at], .values = self.runs.values[self.at] };
+        }
+    };
 
-pub fn appendF32Le(list: *std.ArrayList(u8), allocator: Allocator, value: f32) !void {
-    try appendIntLe(list, allocator, u32, @bitCast(value));
-}
-
-pub fn appendF64Le(list: *std.ArrayList(u8), allocator: Allocator, value: f64) !void {
-    try appendIntLe(list, allocator, u64, @bitCast(value));
-}
-
-pub fn readIntLe(comptime T: type, bytes: []const u8) T {
-    return std.mem.readInt(T, bytes[0..@sizeOf(T)], .little);
-}
-
-pub fn readF32Le(bytes: []const u8) f32 {
-    return @bitCast(readIntLe(u32, bytes));
-}
-
-pub fn readF64Le(bytes: []const u8) f64 {
-    return @bitCast(readIntLe(u64, bytes));
-}
-
-pub const packedByteLen = bitpack.packedByteLen;
-
-/// Bytes of a delta-coded u32 column header: bit width, FOR base, packed length.
-pub const column_header_len = 1 + 8 + 4;
-
-/// The stored length of a scan-id or retention-time column at `offset`, checked against `payload`.
-/// A delta column is FOR-packed deltas behind a 13-byte header; a raw column is `count` u32 values.
-pub fn u32ColumnLen(payload: []const u8, offset: usize, count: usize, delta: bool) !usize {
-    if (!delta) {
-        const len = try std.math.mul(usize, count, @sizeOf(u32));
-        if (payload.len - offset < len) return error.UnexpectedEndOfStream;
-        return len;
+    pub fn iterator(self: Runs) Iterator {
+        return .{ .runs = self };
     }
-    if (payload.len - offset < column_header_len) return error.UnexpectedEndOfStream;
-    const bit_width = payload[offset];
-    if (bit_width > 64) return error.InvalidBitWidth;
-    const pack_len = readIntLe(u32, payload[offset + 9 ..][0..4]);
-    const expected_len = try packedByteLen(bit_width, count);
-    if (pack_len < expected_len) return error.UnexpectedEndOfStream;
-    if (pack_len != expected_len) return error.InvalidMetadataPayload;
-    const len = column_header_len + @as(usize, pack_len);
-    if (payload.len - offset < len) return error.UnexpectedEndOfStream;
-    return len;
-}
-
-/// The checksum of a complete block: over the header up to the checksum field, then the payload.
-pub fn blockChecksum(block_bytes: []const u8) u32 {
-    return crc32.update(crc32.hash(block_bytes[0..checksum_offset]), block_bytes[header_len..]);
-}
-
-/// A block whose header passed the resource checks and whose length matches its header.
-pub const ParsedBlock = struct {
-    header: BlockHeader,
-    payload: []const u8,
 };
 
-pub fn parseHeader(bytes: []const u8) !BlockHeader {
-    if (bytes.len < header_len) return error.UnexpectedEndOfStream;
-    return .{
-        .spectrum_count = readIntLe(u16, bytes[0..2]),
-        .ms_level = bytes[2],
-        .flags = bytes[3],
-        .total_peaks = readIntLe(u32, bytes[4..8]),
-        .mz_scale_factor = readIntLe(u32, bytes[8..12]),
-        .intensity_quant = readIntLe(u16, bytes[12..14]),
-        .intensity_log_scale_lo = readIntLe(u16, bytes[14..16]),
-        .mz_bit_width = bytes[16],
-        .intensity_bit_width = bytes[17],
-        .intensity_log_scale_hi = readIntLe(u16, bytes[18..20]),
-        .rt_min = readF32Le(bytes[20..24]),
-        .rt_max = readF32Le(bytes[24..28]),
-        .payload_bytes = readIntLe(u32, bytes[28..32]),
-        .decompressed_bytes = readIntLe(u32, bytes[32..36]),
-        .checksum = readIntLe(u32, bytes[36..40]),
-    };
+/// Gives `list` the length `n` with contents of no meaning, and returns them. Takes no more
+/// memory than that, since the lists of a block are its largest.
+pub fn sized(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n: usize) ![]T {
+    list.clearRetainingCapacity();
+    try list.ensureTotalCapacityPrecise(gpa, n);
+    list.items.len = n;
+    return list.items;
 }
 
-pub fn parseBlock(block_bytes: []const u8) !ParsedBlock {
-    const header = try parseHeader(block_bytes);
-    try validateBlockHeaderResources(header);
-    const block_end = try std.math.add(usize, header_len, header.payload_bytes);
-    if (block_bytes.len < block_end) return error.UnexpectedEndOfStream;
-    if (block_bytes.len != block_end) return error.TrailingBlockData;
-    return .{ .header = header, .payload = block_bytes[header_len..block_end] };
+/// Sets every item to `value`, whole vectors at a time. The writes are volatile because LLVM
+/// turns any other loop like this into a call of `memset`, and Zig's own goes byte by byte.
+pub fn fill(comptime T: type, items: []T, value: T) void {
+    const lanes = 32 / @sizeOf(T);
+    var i: usize = 0;
+    while (i + lanes <= items.len) : (i += lanes) {
+        const part: *align(@alignOf(T)) volatile @Vector(lanes, T) = @ptrCast(items[i..][0..lanes]);
+        part.* = @splat(value);
+    }
+    for (items[i..]) |*item| @as(*volatile T, item).* = value;
 }
 
-pub fn totalPeakCount(spectra: []const binary_reader.RawSpectrum) !usize {
-    var total: usize = 0;
-    for (spectra) |spectrum| {
-        if (spectrum.mz.len != spectrum.intensity.len) return error.MismatchedPeakArrays;
-        total = try std.math.add(usize, total, spectrum.mz.len);
-    }
-    return total;
+/// Steps and rests take one byte each. This byte says that the value is in a list of its own,
+/// which holds those that are this large or larger.
+pub const escape = 0xff;
+
+/// Room past the end of some lists, so that whole vectors can be read and written there.
+pub const slack = 16;
+
+pub fn zigzag(comptime T: type, difference: T) T {
+    return (difference << 1) ^ (0 -% (difference >> (@bitSizeOf(T) - 1)));
 }
 
-pub fn allMzExactlyF32(spectra: []const binary_reader.RawSpectrum) bool {
-    for (spectra) |spectrum| {
-        for (spectrum.mz) |value| {
-            if (@as(f64, @as(f32, @floatCast(value))) != value) return false;
-        }
-    }
-    return true;
-}
-
-fn shouldUseRans(encoded_len: usize, raw_len: usize, min_gain_percent: u8) bool {
-    if (raw_len == 0 or encoded_len >= raw_len) return false;
-    const required = 100 - @min(@as(usize, min_gain_percent), 99);
-    const left = std.math.mul(u64, encoded_len, 100) catch return false;
-    const right = std.math.mul(u64, raw_len, required) catch return false;
-    return left < right;
-}
-
-pub fn maybeEncodeRansAlloc(allocator: Allocator, raw: []const u8, min_gain_percent: u8) !RansCandidate {
-    if (raw.len == 0) {
-        return .{
-            .encoded = null,
-            .estimated_total_bytes = 0,
-            .raw_bytes = 0,
-        };
-    }
-
-    const analysis = rans.analyze(raw);
-    if (!shouldUseRans(analysis.estimated_total_bytes, raw.len, min_gain_percent)) {
-        return .{
-            .encoded = null,
-            .estimated_total_bytes = analysis.estimated_total_bytes,
-            .raw_bytes = raw.len,
-        };
-    }
-
-    const encoded = try rans.encodeAnalyzedAlloc(allocator, raw, analysis);
-    errdefer allocator.free(encoded);
-    if (!shouldUseRans(encoded.len, raw.len, min_gain_percent)) {
-        allocator.free(encoded);
-        return .{
-            .encoded = null,
-            .estimated_total_bytes = analysis.estimated_total_bytes,
-            .raw_bytes = raw.len,
-        };
-    }
-
-    return .{
-        .encoded = encoded,
-        .estimated_total_bytes = analysis.estimated_total_bytes,
-        .raw_bytes = raw.len,
-    };
+pub fn unzigzag(comptime T: type, stored: T) T {
+    return (stored >> 1) ^ (0 -% (stored & 1));
 }
