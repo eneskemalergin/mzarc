@@ -125,12 +125,12 @@ fn commandInspect(io: std.Io, allocator: std.mem.Allocator, args: []const [:0]co
     const options = try parseOptions(args[3..], &.{.json});
     const info = try source_document.inspect(io, allocator, input_path);
     if (options.json) {
-        printStdout(io, "{{\"file\":{f},\"mode\":\"{s}\",\"codec\":{d},\"stream_bytes\":{d},\"archive_bytes\":{d},\"document_bytes\":{d}}}\n", .{
-            std.json.fmt(input_path, .{}), @tagName(info.header.mode), info.header.codec, info.header.stream_len, info.archive_bytes, info.output_bytes,
+        printStdout(io, "{{\"file\":{f},\"mode\":\"{s}\",\"archive_bytes\":{d},\"document_bytes\":{d}}}\n", .{
+            std.json.fmt(input_path, .{}), @tagName(info.mode), info.archive_bytes, info.output_bytes,
         });
     } else {
-        printStdout(io, "file: {s}\nmode: {s}\ncodec: {d}\nstream bytes: {d}\narchive bytes: {d}\ndocument bytes: {d}\n", .{
-            input_path, @tagName(info.header.mode), info.header.codec, info.header.stream_len, info.archive_bytes, info.output_bytes,
+        printStdout(io, "file: {s}\nmode: {s}\narchive bytes: {d}\ndocument bytes: {d}\n", .{
+            input_path, @tagName(info.mode), info.archive_bytes, info.output_bytes,
         });
     }
 }

@@ -2,10 +2,11 @@
 //! damaged archives, and the source index slack rule.
 
 const std = @import("std");
-const codec = @import("codec");
 const source_document = @import("source_document");
 
 const fixture = "test/fixtures/small.mzML";
+const LOSSLESS = 1;
+const DOCUMENT = 1 << 4;
 
 fn pathIn(tmp: *std.testing.TmpDir, buffer: []u8, name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buffer, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
@@ -62,7 +63,7 @@ test "[integration] - [source-document exact]: decodes a hand-built archive to i
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const source = "<?xml version=\"1.0\"?>\n<mzML><!-- kept --></mzML>\n";
-    const archive = try handArchive(std.testing.allocator, source_document.flag_source_document | codec.flag_lossless, 0, source);
+    const archive = try handArchive(std.testing.allocator, DOCUMENT | LOSSLESS, 0, source);
     defer std.testing.allocator.free(archive);
 
     const decoded = try decodeBytes(&tmp, archive);
@@ -99,7 +100,7 @@ test "[integration] - [source-document lossy]: decodes a hand-built record strea
     try stream.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, 0)));
     try stream.append(allocator, 7); // index list offset
     try stream.append(allocator, 0);
-    const archive = try handArchive(allocator, source_document.flag_source_document, 1, stream.items);
+    const archive = try handArchive(allocator, DOCUMENT, 1, stream.items);
     defer allocator.free(archive);
 
     // Independent expectation: the lossy intensity reconstruction expm1(level / Q * L), little-endian f32, Base64.
@@ -138,7 +139,7 @@ test "[regression] - [source-document lossy]: rebuilds every fileChecksum from t
     try stream.append(allocator, 8);
     try appendRawRecord(&stream, allocator, "</second>");
     try stream.append(allocator, 0);
-    const archive = try handArchive(allocator, source_document.flag_source_document, 1, stream.items);
+    const archive = try handArchive(allocator, DOCUMENT, 1, stream.items);
     defer allocator.free(archive);
 
     // Independent expectation: each checksum is the standard-library SHA-1 of every output byte before it.
@@ -162,7 +163,7 @@ test "[regression] - [source-document lossy]: rebuilds every fileChecksum from t
 test "[failure] - [source-document header]: rejects every invalid field" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const flags = source_document.flag_source_document | codec.flag_lossless;
+    const flags = DOCUMENT | LOSSLESS;
     const good = try handArchive(std.testing.allocator, flags, 0, "x");
     defer std.testing.allocator.free(good);
     const cases = [_]struct { index: usize, value: u8 }{
@@ -190,22 +191,22 @@ test "[failure] - [source-document header]: rejects every invalid field" {
 }
 
 test "[failure] - [source-document header]: rejects the block-stream codec in lossy mode" {
-    var bytes: [codec.header_len]u8 = @splat(0);
+    var bytes: [32]u8 = @splat(0);
     bytes[0..4].* = "MZAR".*;
     std.mem.writeInt(u16, bytes[4..6], 1, .little);
-    std.mem.writeInt(u32, bytes[8..12], source_document.flag_source_document, .little);
+    std.mem.writeInt(u32, bytes[8..12], DOCUMENT, .little);
     std.mem.writeInt(u16, bytes[12..14], 2, .little);
     std.mem.writeInt(u16, bytes[14..16], 1, .little);
     try std.testing.expectError(error.UnsupportedCodec, source_document.Header.decode(&bytes));
-    std.mem.writeInt(u32, bytes[8..12], source_document.flag_source_document | codec.flag_lossless, .little);
+    std.mem.writeInt(u32, bytes[8..12], DOCUMENT | LOSSLESS, .little);
     std.mem.writeInt(u16, bytes[14..16], 0, .little);
     try std.testing.expectEqual(@as(u16, 2), (try source_document.Header.decode(&bytes)).codec);
 }
 
 test "[failure] - [source-document header]: names an archive that an earlier version made of a dump" {
-    var bytes: [codec.header_len]u8 = @splat(0);
-    bytes[0..4].* = codec.magic;
-    std.mem.writeInt(u16, bytes[4..6], codec.version_major, .little);
+    var bytes: [32]u8 = @splat(0);
+    bytes[0..4].* = "MZAR".*;
+    std.mem.writeInt(u16, bytes[4..6], 1, .little);
     for (0..9) |flags| {
         std.mem.writeInt(u32, bytes[8..12], @intCast(flags), .little);
         const expected = if (flags < 8) error.ArchiveFromEarlierVersion else error.InvalidFlags;
@@ -328,17 +329,17 @@ test "[failure] - [source-document decode]: writes no more than the header decla
     _ = try source_document.encodeExact(std.testing.io, allocator, try pathIn(&tmp, &a, "source"), try pathIn(&tmp, &b, "arc"));
     const blocks = try tmp.dir.readFileAlloc(std.testing.io, "arc", allocator, .unlimited);
     defer allocator.free(blocks);
-    const zlib_stream = try handArchive(allocator, source_document.flag_source_document | codec.flag_lossless, 0, source);
+    const zlib_stream = try handArchive(allocator, DOCUMENT | LOSSLESS, 0, source);
     defer allocator.free(zlib_stream);
     var vtable: std.Io.VTable = undefined;
     const io = CountingWrites.io(&vtable);
 
-    for ([_][]u8{ blocks, zlib_stream }) |archive| {
+    for ([_][]u8{ blocks, zlib_stream }, [_]anyerror{ error.InvalidRecord, error.StreamLengthMismatch }) |archive, expected| {
         for ([_]u64{ 0, 1 << 20, source.len - 1 }) |declared| {
             std.mem.writeInt(u64, archive[24..32], declared, .little);
             try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "arc", .data = archive });
             CountingWrites.written = 0;
-            try std.testing.expectError(error.StreamLengthMismatch, source_document.decode(io, allocator, try pathIn(&tmp, &a, "arc"), try pathIn(&tmp, &b, "out")));
+            try std.testing.expectError(expected, source_document.decode(io, allocator, try pathIn(&tmp, &a, "arc"), try pathIn(&tmp, &b, "out")));
             try std.testing.expect(CountingWrites.written <= declared);
         }
     }
@@ -387,7 +388,7 @@ test "[integration] - [source-document inspect]: reports the document length tha
         const decoded = try source_document.decode(std.testing.io, std.testing.allocator, archive_path, try pathIn(&tmp, &b, "out"));
         const info = try source_document.inspect(std.testing.io, std.testing.allocator, archive_path);
 
-        try std.testing.expectEqual(mode, info.header.mode);
+        try std.testing.expectEqual(mode, info.mode);
         try std.testing.expectEqual(decoded.output_bytes, info.output_bytes);
         try std.testing.expectEqual(decoded.archive_bytes, info.archive_bytes);
     }
@@ -664,7 +665,7 @@ test "[integration] - [source-document lossy]: rounds flagged m/z arrays to f32 
         var stream: std.ArrayList(u8) = .empty;
         defer stream.deinit(allocator);
         try mzRecordStream(allocator, &stream, layout, &codes);
-        const archive = try handArchive(allocator, source_document.flag_source_document, 1, stream.items);
+        const archive = try handArchive(allocator, DOCUMENT, 1, stream.items);
         defer allocator.free(archive);
 
         // Independent expectation: code / 500000 in f64, rounded to f32 when the f32 bit is set.
@@ -687,7 +688,7 @@ test "[integration] - [source-document lossy]: rounds flagged m/z arrays to f32 
     var stream: std.ArrayList(u8) = .empty;
     defer stream.deinit(allocator);
     try mzRecordStream(allocator, &stream, 0x04, &codes);
-    const archive = try handArchive(allocator, source_document.flag_source_document, 1, stream.items);
+    const archive = try handArchive(allocator, DOCUMENT, 1, stream.items);
     defer allocator.free(archive);
     try std.testing.expectError(error.InvalidRecord, decodeBytes(&tmp, archive));
 }

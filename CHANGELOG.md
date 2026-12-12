@@ -6,27 +6,26 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-mzarc is a file compressor for mzML files, and only that. The second path, through Dump V1 files, is gone.
+mzarc is a file compressor for mzML files, and only that. The second path, through Dump V1 files, is gone, and the exact mode is written anew with much less code. The program has 0.8 MB instead of 1.9 MB.
 
-Three changes need action:
+Two changes need action:
 
 - **Restore Dump V1 archives with version 0.5.0.** `decode` and `inspect` refuse them (`ArchiveFromEarlierVersion`). Exact and lossy archives of mzML files still decode, and new ones have the same bytes as before.
 - **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two dumps. mzDiff compares the mzML files themselves and shows what differs.
-- **Build with `-Dx86-64-v3=false` in place of `-Dexact-v3=false`.** The build stops on the old name.
 
 ### Changed
 
 - **`encode`** takes a file of any name. It took one that does not end in `.mzML` for a Dump V1 file.
-- **`inspect`** no longer prints `kind`, because there is only one kind of archive.
-- **Speed** (`encode`, `decode`): exact archives are faster to write and to read on CPUs without AVX2.
-- **Program**: 1.6 MB, from 1.9 MB.
+- **Exact archives** are a little faster to write and to read, most of all on CPUs without AVX2, and take less memory.
+- **`inspect`** prints the mode and the two sizes, without `kind`, `codec`, and `stream bytes`.
+- **An existing output** is replaced by a plain rename. That takes longer on btrfs and ext4, which write the new file out first, but there is no moment without a file of that name.
 - **Benchmark**: the pages show the archives of mzML files only. The numbers are those of 0.5.0. MScompress is compared by the values it restores.
 
 ### Removed
 
 - **Dump V1**: the commands `dump`, `dump-inspect`, `validate`, and `validate-adversarial`, Dump V1 files as the input of `encode`, and their archives.
 - **Options that only applied to Dump V1**: `--intensity-quant`, `--verbose-blocks`, `--verbose-timing`, `--mz-rans-min-gain`, and `--intensity-rans-min-gain`, and `--blocks` of `inspect`.
-- **`zig build check-fixture`**, whose file is gone.
+- **Build options and steps**: `-Dexact-v3` and `zig build check-fixture`.
 
 ## [0.5.0] - 2026-12-05
 

@@ -50,7 +50,7 @@ mzarc runs on one thread. It reads mzML through [zmz](https://github.com/eneskem
 
 ## Quick start
 
-mzarc uses Zig 0.16.0 from `PATH`. The first build fetches zmz 0.2.0 and its zipir 0.5.0 dependency by URL and hash; wthecksum `crc32` is vendored in `vendor/crc32`. Building, testing, and running mzarc do not require Python.
+mzarc uses Zig 0.16.0 from `PATH`. The first build fetches zmz 0.2.0 and zipir 0.5.0 by URL and hash. Building, testing, and running mzarc do not require Python.
 
 ```bash
 zig build --release=fast
@@ -72,7 +72,7 @@ Archive an mzML file, check the archive, and restore the file. `inspect` reads t
 
 Lossy `encode` refuses an array whose values do not match its declared length, and names the spectrum and the array. [mzDiff](https://github.com/eneskemalergin/mzDiff) shows what differs between two mzML files.
 
-The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. On x86-64 it also carries a copy of the exact mode built for x86-64-v3, and uses it on CPUs that support that level; both copies write the same bytes. `-Dx86-64-v3=false` leaves the copy out, for a binary of 0.8 MB instead of 1.6 MB. Run `zig build` for a native-host Debug binary with symbols.
+The release build is a stripped program of 0.8 MB for the baseline CPU of the host's architecture. On x86-64 it uses AVX2 where the CPU has it, with the same results. Run `zig build` for a Debug build with symbols.
 
 ## Benchmark
 
@@ -113,7 +113,7 @@ An exact archive holds the file as a stream of blocks. Each block separates the 
 
 A lossy archive rounds a 64-bit m/z value to the nearest 0.000002 Da, an error of at most 0.000001 Da plus f64 rounding. It places an intensity on one of 16,384 levels of `log1p(intensity)`, spread from zero to the largest value of its array. The error of `1 + intensity` is about 0.54% at most, for the largest values an f32 can hold, and smaller the smaller that largest value is. Arrays that do not fit this, such as those with negative intensities, stay exact, and 32-bit m/z arrays always do. `decode` writes `encodedLength`, the index offsets, and `fileChecksum` for the new byte positions.
 
-A command that fails leaves an existing output file as it was. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. An archive that is damaged or cut off is refused. A CRC-32/ISO-HDLC covers what it stores, from wthecksum `crc32`, a Zig library by the same author, vendored in `vendor/crc32` until its own repository is published. It selects PCLMUL or VEX PCLMUL on x86-64 and the CRC32 or PMULL instructions on AArch64 at run time, and keeps a portable table path.
+A command that fails leaves the output file that was there. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
 
 Format 1.0 is not use-ready yet. Archives may have to be made again after an update. Exact and lossy archives that earlier versions wrote still decode. Archives of Dump V1 files, which versions up to 0.5.0 wrote, are refused with `ArchiveFromEarlierVersion`; restore them with one of those versions.
 
@@ -141,7 +141,6 @@ Repository responsibilities stay narrow:
 ```text
 src/         The compressor and the command
 test/        Tests and their two mzML files
-vendor/      wthecksum crc32, vendored unchanged
 tools/       Smoke test and peer-build commands
 validation/  Comparison of two mzML files, which the benchmark checks archives with
 bench/       Benchmark harness, per-input reports and rows, and summary figures
@@ -191,7 +190,7 @@ Concurrency remains outside the current product scope.
   - **Credit:** Jarek Duda for asymmetric numeral systems and Fabian Giesen for the byte-aligned reference implementation, interleaved rANS, and notes.
   - **Terms:** [`ryg_rans` is released into the public domain](https://github.com/rygorous/ryg_rans/blob/master/LICENSE).
   - **Logic used:** The reverse-order encoder, the state update, and interleaved states that share one stream of 16-bit words.
-  - **How it is used:** `src/rans_scalar.zig` and `src/rans_simd.zig` implement 32-bit rANS with 12-bit frequencies, mzarc's own frequency tables and wire layout, and checks for damaged input: an order-0 coder with 32 states and an order-1 coder with 48 states, in AVX2 loops and in scalar loops that write the same bytes.
+  - **How it is used:** `src/rans.zig` and `src/rans_avx2.zig` implement 32-bit rANS with 12-bit frequencies, mzarc's own frequency tables and layout, and checks for damaged input: an order-0 coder with 32 states and an order-1 coder with 48 states, whose loops for AVX2 and for one state at a time write the same bytes.
 
 <p align="center">
   <picture>
