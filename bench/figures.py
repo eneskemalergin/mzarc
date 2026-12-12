@@ -57,13 +57,12 @@ def read_context(path):
         return {row[0]: row[1] for row in csv.reader(f, delimiter="\t") if row}
 
 
-# Columns record_row writes in bench/run.sh.
+# The columns of a row, as bench/run.sh writes them.
 ROW_COLUMNS = [
     "method", "threads", "validation", "bytes", "percent",
     "enc_ms", "enc_iqr", "enc_rate", "enc_rss", "dec_ms", "dec_iqr", "dec_rate", "dec_rss",
     "enc_mean", "enc_sd", "dec_mean", "dec_sd", "enc_ins", "dec_ins", "input_bytes",
 ]
-ERROR_COLUMNS = ["method", "mz_error", "log_error", "limit", "arrays"]
 
 
 def load_result(directory):
@@ -79,11 +78,9 @@ def load_result(directory):
             r["kind"] = kind
             r["parallel"] = "[P]" in r["method"]
         sections[kind] = rows
-    errors = read_rows(d / "lossy-errors.tsv", ERROR_COLUMNS)
-    # Peer methods the run could not measure, with the reason; absent in older runs.
-    failed = d / "failures.tsv"
-    ctx["failures"] = read_rows(failed, ["method", "reason"]) if failed.exists() else []
-    return ctx, sections, errors
+    # Peer methods the run could not measure, with the reason.
+    ctx["failures"] = read_rows(d / "failures.tsv", ["method", "reason"])
+    return ctx, sections
 
 
 def is_mzarc(method):

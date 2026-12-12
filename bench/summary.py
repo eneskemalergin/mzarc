@@ -47,7 +47,7 @@ class Summary:
             self.inputs = list(csv.DictReader(f, delimiter="\t"))
         self.data = {}
         for i in self.inputs:
-            ctx, sections, _ = fx.load_result(self.bench / "results" / i["label"])
+            ctx, sections = fx.load_result(self.bench / "results" / i["label"])
             rows = {}
             for kind, method, label, _ in TOOLS:
                 # None when the run could not measure the method (its failures.tsv says why).
@@ -188,8 +188,7 @@ class Summary:
             for label in self.labels])
         out += ["", "- Archive size as a share of the mzML file. The first four restore the document byte for byte, "
                 "MScompress one with the same values in other bytes.",
-                "- `mzarc lossy` keeps m/z and intensity within the format's bounds; each report gives the largest "
-                "error observed."] + self.failures() + [""]
+                "- `mzarc lossy` rounds the peaks and keeps everything else."] + self.failures() + [""]
         out += ["## Speed", "", fx.picture("summary/02-speed", "Encode and decode speed per input and tool"), ""]
         for key, words in (("enc_rate", "Encode"), ("dec_rate", "Decode")):
             out += self.table([f"{words} (MiB/s)"] + LOSSLESS, [
@@ -206,9 +205,9 @@ class Summary:
                 "Each peer on one thread against `mzarc exact`:", ""]
         out += self.not_best()
         out += ["", "## How the numbers are taken", "",
-                "- `bench/run.sh` measures one input: it builds the stripped ReleaseFast binary, checks every "
-                "round trip before and after timing, and measures each operation with zebrac (one warmup, then a "
-                "fixed number of samples: five on inputs under 100 MB, three on larger ones).",
+                "- `bench/run.sh` measures one input: it builds the stripped ReleaseFast binary, runs each command "
+                "once without timing and then a fixed number of times under zebrac (five on inputs under 100 MB, "
+                "three on larger ones), and checks what comes back.",
                 "- Every tool runs in the same batch on the same host, so they share its load; each report records "
                 "the load average and flags timings whose spread is wide.",
                 "- `cmp` checks the archives that restore the mzML byte for byte. For MScompress and the lossy archive, "
@@ -222,17 +221,11 @@ class Summary:
                 "- `run.sh` needs Zig 0.16.0, zebrac 0.6.2, gzip, pigz, zstd, xz, and jq on `PATH`, and MScompress "
                 "at `tools/bin/mscompress-msz` ([tools/README.md](../tools/README.md)). zebrac is Linux-only and needs "
                 "`perf_event_open`; the runner has no fallback measurement source.",
-                "- Each operation is one direct zebrac command. The runner requires the reported arguments, sample "
-                "counts, failure count, and units to match the request before it keeps a result.",
-                "- The release version in `build.zig.zon` must match the latest released entry in `CHANGELOG.md`; "
-                "every other tool's version is queried directly.",
                 "- A run writes to ignored `tmp/bench/runs/`, under a name that ends in `.partial` until it finishes. "
-                "An accepted run is copied to `results/LABEL/` without "
-                "its zebrac JSON, and `summary.py` rebuilds this page from those directories; `report.py` redraws "
-                "one input's report and figures from its rows.",
-                "- `bash bench/run.sh --check` checks the harness on the tiny parser example in the data root "
-                "(`~/Github/data/mzml`, or `MZARC_DATA`): argument rejection, output ownership, missing tools, "
-                "failed validation, malformed zebrac results, and one complete sanity report. Parser examples need "
+                "An accepted run is copied to `results/LABEL/`, and `summary.py` rebuilds this page from those "
+                "directories; `report.py` redraws one input's report and figures from its rows.",
+                "- `bash bench/run.sh --check` runs the harness on the tiny parser example in the data root "
+                "(`~/Github/data/mzml`, or `MZARC_DATA`), once with a peer that fails. Parser examples need "
                 "`--sanity`, which labels the report as a wiring check and draws no figures.",
                 "- Only the figures and reports use Python, from the pinned `bench/venv`; the mzarc build, its "
                 "tests, and the measurements do not.", ""]

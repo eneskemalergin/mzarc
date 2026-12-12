@@ -8,7 +8,7 @@
 
 - **Whole document, byte exact:** `mzarc exact` writes 52.99 MiB, 70.99% of the mzML, 1.29% smaller than the smallest general-purpose archive, `xz -6 -T4 [P]` (71.92%). It encodes at 319.05 MiB/s and decodes at 670.80 MiB/s, second-fastest to encode and the fastest to decode among the 5 single-threaded methods (`zstd -3 --single-thread` is the fastest other at 398.35 and 650.70 MiB/s), with 5.05 and 3.45 MiB peak RSS.
 - **Same values, other bytes:** `MScompress -t1` writes 49.97 MiB, 66.94% of the mzML, and restores the values but not the bytes. `mzarc exact` is 6.05% larger than that, encodes 9.0 times as fast, and decodes 184 times as fast.
-- **Lossy:** the lossy archive is 44.44% of the mzML, 37.40% smaller than the exact archive. After a round trip every m/z is unchanged, because the arrays hold f32 values, and `log1p` of an intensity is off by 0.000270 at most.
+- **Lossy:** the lossy archive is 44.44% of the mzML, 37.40% smaller than the exact archive.
 
 <p align="center">
   <picture>
@@ -49,16 +49,6 @@ The column Restores says what comes back: the same bytes, the same values in oth
 | MScompress -t1          |     2,104.2 |      5.3 |    20,457.1 |     16.0 |
 | MScompress -t4 [P]      |       717.6 |      8.3 |     5,952.0 |     27.8 |
 | mzarc lossy             |     1,717.2 |     25.5 |     1,573.4 |     16.9 |
-
-## Errors of the lossy archive
-
-The largest error in the whole file, and what the format allows there:
-
-- m/z: 0 of 0.000001 Da
-- `log1p` of an intensity: 0.000270 of 0.000542
-- Arrays coded with loss: 2008 of 2011; the others stay exact
-
-The lossy mode keeps an array exact when it cannot hold it: 32-bit m/z, unsupported compression, negative or non-finite intensity. A 64-bit m/z array whose values are all f32 comes back exact.
 
 <p align="center">
   <picture>
@@ -108,5 +98,4 @@ The lossy mode keeps an array exact when it cannot hold it: 32-bit m/z, unsuppor
 The full-precision rows sit beside this report; the tables above round them.
 
 - [exact.tsv](exact.tsv), [values.tsv](values.tsv), [lossy.tsv](lossy.tsv): method, threads, validation, artifact bytes, percent of mzML, encode median, IQR (ms), MiB/s, RSS (MiB), the same four for decode, encode and decode mean and SD (ms), median instructions, and mzML bytes.
-- [lossy-errors.tsv](lossy-errors.tsv): method, max m/z error (Da), max log1p intensity error, its limit, arrays transformed.
 - [context.tsv](context.tsv): the run context and tool versions above.

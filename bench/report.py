@@ -3,9 +3,9 @@
     bench/venv/bin/python -I bench/report.py RUN_DIR [--sanity]
 
 RUN_DIR holds what bench/run.sh measured: context.tsv, exact.tsv, values.tsv, lossy.tsv, and
-lossy-errors.tsv. This writes RUN_DIR/report.md and, unless --sanity, the figure
-pairs under RUN_DIR/figures/. Every number in the report comes from those rows; the tables round
-them, the TSV files keep full precision.
+failures.tsv. This writes RUN_DIR/report.md and, unless --sanity, the figure pairs under
+RUN_DIR/figures/. Every number in the report comes from those rows; the tables round them, the TSV
+files keep full precision.
 """
 
 import sys
@@ -24,11 +24,6 @@ def pct(value):
 
 def num(value, digits=2):
     return f"{value:,.{digits}f}"
-
-
-def error(text):
-    """'0.000642642932' -> '0.000643', and a plain 0 for no error."""
-    return f"{float(text):.6f}" if float(text) else "0"
 
 
 def threads(cls):
@@ -61,7 +56,7 @@ class Report:
     def __init__(self, directory, sanity):
         self.dir = Path(directory)
         self.sanity = sanity
-        self.ctx, self.sections, self.errors = fx.load_result(self.dir)
+        self.ctx, self.sections = fx.load_result(self.dir)
         self.mzml_bytes = int(self.ctx["mzml_bytes"])
         self.workers = self.ctx["threads"]
         self.lines = []
@@ -107,13 +102,9 @@ class Report:
                 f"{versus(exact['bytes'], ms['bytes'])} that, encodes {exact['enc_rate'] / ms['enc_rate']:.1f} times as "
                 f"fast, and decodes {exact['dec_rate'] / ms['dec_rate']:.0f} times as fast.")
         lossy = self.row("lossy", "mzarc lossy")
-        err = {e["method"]: e for e in self.errors}["mzarc lossy"]
-        mz = ("every m/z is unchanged, because the arrays hold f32 values"
-              if float(err["mz_error"]) == 0 else f"m/z is off by {error(err['mz_error'])} Da at most")
         self.out(
             f"- **Lossy:** the lossy archive is {pct(lossy['percent'])} of the mzML, "
-            f"{versus(lossy['bytes'], exact['bytes'])} the exact archive. After a round trip {mz}, and `log1p` of an "
-            f"intensity is off by {error(err['log_error'])} at most.")
+            f"{versus(lossy['bytes'], exact['bytes'])} the exact archive.")
 
     def main_table(self, rows):
         self.out(
@@ -178,14 +169,6 @@ class Report:
             for f in self.ctx["failures"]:
                 self.out(f"- `{f['method']}`: {f['reason']}.")
             self.out("")
-        self.out("## Errors of the lossy archive", "",
-                 "The largest error in the whole file, and what the format allows there:", "")
-        for e in self.errors:
-            self.out(f"- m/z: {error(e['mz_error'])} of 0.000001 Da",
-                     f"- `log1p` of an intensity: {error(e['log_error'])} of {error(e['limit'])}",
-                     f"- Arrays coded with loss: {e['arrays']}; the others stay exact")
-        self.out("", "The lossy mode keeps an array exact when it cannot hold it: 32-bit m/z, unsupported compression, "
-                 "negative or non-finite intensity. A 64-bit m/z array whose values are all f32 comes back exact.", "")
         if not self.sanity:
             self.out(fx.picture("figures/memory", "Peak RSS of every method on this file, encode and decode"), "")
         samples = int(c["samples"])
@@ -226,8 +209,6 @@ class Report:
                  "- [exact.tsv](exact.tsv), [values.tsv](values.tsv), [lossy.tsv](lossy.tsv): method, threads, "
                  "validation, artifact bytes, percent of mzML, encode median, IQR (ms), MiB/s, RSS (MiB), the same "
                  "four for decode, encode and decode mean and SD (ms), median instructions, and mzML bytes.",
-                 "- [lossy-errors.tsv](lossy-errors.tsv): method, max m/z error (Da), max log1p intensity error, "
-                 "its limit, arrays transformed.",
                  "- [context.tsv](context.tsv): the run context and tool versions above.")
         text = "\n".join(align_tables(self.lines)) + "\n"
         (self.dir / "report.md").write_text(text)
