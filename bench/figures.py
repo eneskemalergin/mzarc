@@ -46,40 +46,29 @@ KINDS = {
 MIB = 1048576
 
 
-def read_rows(path, columns):
-    """The rows of one headerless TSV as dicts keyed by `columns`; numbers stay strings."""
-    with open(path, newline="") as f:
-        return [dict(zip(columns, row)) for row in csv.reader(f, delimiter="\t")]
-
-
 def read_context(path):
     with open(path, newline="") as f:
         return {row[0]: row[1] for row in csv.reader(f, delimiter="\t") if row}
 
 
-# The columns of a row, as bench/run.sh writes them.
-ROW_COLUMNS = [
-    "method", "threads", "validation", "bytes", "percent",
-    "enc_ms", "enc_iqr", "enc_rate", "enc_rss", "dec_ms", "dec_iqr", "dec_rate", "dec_rss",
-    "enc_mean", "enc_sd", "dec_mean", "dec_sd", "enc_ins", "dec_ins", "input_bytes",
-]
-
-
 def load_result(directory):
-    """One run directory: its context and every row file, numbers converted."""
+    """One run directory: its context, and its rows by kind with speeds and shares worked out."""
     d = Path(directory)
     ctx = read_context(d / "context.tsv")
-    sections = {}
-    for kind in ("exact", "values", "lossy"):
-        rows = read_rows(d / f"{kind}.tsv", ROW_COLUMNS)
-        for r in rows:
-            for k in ROW_COLUMNS[3:]:
-                r[k] = float(r[k]) if r[k] != "" else None
-            r["kind"] = kind
+    size = int(ctx["mzml_bytes"])
+    sections = {"exact": [], "values": [], "lossy": [], "failed": []}
+    with open(d / "rows.tsv", newline="") as f:
+        for r in csv.DictReader(f, delimiter="\t"):
             r["parallel"] = "[P]" in r["method"]
-        sections[kind] = rows
-    # Peer methods the run could not measure, with the reason.
-    ctx["failures"] = read_rows(d / "failures.tsv", ["method", "reason"])
+            if r["kind"] != "failed":
+                r["bytes"] = int(r["archive_bytes"])
+                r["percent"] = 100 * r["bytes"] / size
+                for side, words in (("enc", "encode"), ("dec", "decode")):
+                    r[f"{side}_ms"] = float(r[f"{words}_ms"])
+                    r[f"{side}_iqr"] = float(r[f"{words}_iqr_ms"])
+                    r[f"{side}_rate"] = mib(size) / (r[f"{side}_ms"] / 1000)
+                    r[f"{side}_rss"] = float(r[f"{words}_rss_mib"])
+            sections[r["kind"]].append(r)
     return ctx, sections
 
 

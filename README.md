@@ -10,7 +10,7 @@
 
 <p align="center">
   A file compressor for mass spectrometry data.<br />
-  On the reference file: 75.55 MiB of mzML to a 22.67 MiB archive that restores it byte for byte, smaller than xz -6.
+  On the reference file: 75.55 MiB of mzML to a 22.66 MiB archive that restores it byte for byte, smaller than xz -6.
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 
 ## What mzarc does
 
-`mzarc` does for mzML files what gzip and zstd do for any file: it makes them smaller and gives them back byte for byte. It knows what an mzML holds, so its archives are smaller than those of `xz -6` on the [benchmark](#benchmark). Restoring a file takes about as long as with `zstd -3`, archiving it 9 to 25% longer, and neither needs 10 MiB of memory.
+`mzarc` does for mzML files what gzip and zstd do for any file: it makes them smaller and gives them back byte for byte. It knows what an mzML holds, so its archives are smaller than those of `xz -6` on the [benchmark](#benchmark). Archiving a file and restoring it take about as long as with `zstd -3`, and about 5 MiB of memory.
 
 ```text
 mzML -> mzarc encode -> .mzarc -> mzarc decode -> the same mzML
@@ -76,18 +76,24 @@ The release build is a stripped program of 0.7 MB for the baseline CPU of the ho
 
 ## Benchmark
 
-[bench/README.md](bench/README.md) compares mzarc with gzip, zstd, xz, and MScompress on three inputs of different shapes, every method reading the mzML file; each input has its own report with the parallel runs and the timing spread. Single-threaded results for the exact archives:
+[bench/README.md](bench/README.md) compares both modes with gzip, zstd, xz, and MScompress on three inputs of different shapes, on one thread and on four. On one thread:
 
-| Input     | mzarc exact | Smallest peer | mzarc decode (MiB/s) | zstd -3 decode (MiB/s) | mzarc decode RSS (MiB) |
-| --------- | ----------: | ------------: | -------------------: | ---------------------: | ---------------------: |
-| 15HCD     |      30.00% |        30.96% |                  891 |                    939 |                   4.55 |
-| KOR2491   |      70.99% |        71.99% |                  671 |                    651 |                   3.45 |
-| crosslink |      70.61% |        71.05% |                  832 |                    638 |                   4.25 |
+| Input     | Tool        |   Size | Write (MiB/s) | Read (MiB/s) | Memory (MiB) |
+| --------- | ----------- | -----: | ------------: | -----------: | -----------: |
+| 15HCD     | mzarc exact | 30.00% |           432 |        1,161 |          5.2 |
+| 15HCD     | mzarc lossy | 16.48% |           124 |          186 |         12.8 |
+| 15HCD     | zstd -3     | 31.27% |           332 |          939 |          5.3 |
+| KOR2491   | mzarc exact | 70.99% |           482 |          838 |          3.5 |
+| KOR2491   | mzarc lossy | 34.82% |            57 |           76 |          4.5 |
+| KOR2491   | zstd -3     | 72.49% |           398 |          651 |          5.1 |
+| crosslink | mzarc exact | 70.61% |           573 |          815 |          4.5 |
+| crosslink | mzarc lossy | 16.93% |           107 |          142 |          5.8 |
+| crosslink | zstd -3     | 71.05% |           473 |          638 |          5.1 |
 
-- Sizes are a share of the mzML; the smallest peer is the smallest of gzip -6, zstd -3, and xz -6 on one thread.
-- The exact archive is the smallest on all three. It decodes faster than `zstd -3` on KOR2491 and crosslink and 5% slower on 15HCD, and encodes at 303 to 434 MiB/s, 57 to 176 times faster than `xz -6`.
-- The lossy archive is 20.56%, 44.44%, and 15.78% of the mzML on the same inputs.
-- MScompress restores the same values, not the same bytes. Its archives are 28.63%, 66.94%, and 73.58% of the mzML, and it decodes at 4 to 13 MiB/s.
+- The size is that of the archive as a share of the mzML. The speed is mzML read or restored per second. The memory is the peak of writing or reading, whichever is higher.
+- The exact archive is smaller than those of `gzip -6`, `zstd -3`, and `xz -6` on all three, at about the speed of `zstd -3`. `xz -6` takes 80 to 230 times as long to write.
+- The lossy archive takes more time, because it has to undo the zlib of every array and to do it again.
+- MScompress restores the same values, not the same bytes. Its archives are 28.63%, 66.94%, and 73.58% of the mzML, and it reads them at 4 to 13 MiB/s.
 
 <p align="center">
   <picture>
@@ -105,7 +111,7 @@ The release build is a stripped program of 0.7 MB for the baseline CPU of the ho
   </picture>
 </p>
 
-The numbers are those of version 0.5.0. Every tool ran in the same batch on one shared host, so the comparison is fair within an input; absolute speeds move with the host's load, which each report records.
+All tools ran on the same machine, but not on the same day: mzarc is measured for every version, the others only when they change. Speeds within 20% of each other count as equal.
 
 ## How it works
 
