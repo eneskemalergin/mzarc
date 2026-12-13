@@ -2,36 +2,38 @@
 
 # Changelog
 
-All notable changes to mzarc are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area.
+All notable changes to mzarc are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, any version may change the commands and the archive format.
 
 ## [Unreleased]
 
-mzarc is a file compressor for mzML files, and only that. The second path, through Dump V1 files, is gone, and the rest is written anew with about a third of the code. The program has 0.7 MB instead of 1.9 MB. Exact archives keep their bytes. Lossy archives are stored like the exact ones and are a good deal smaller.
+mzarc is a file compressor and nothing else: the second way in, through Dump V1 files, is gone. Exact archives are the same as in 0.5.0, and take less time and memory. Lossy archives are smaller on most files and keep the intensities more exactly.
 
-Two changes need action:
+Three changes need action:
 
-- **Restore older archives with the version that wrote them.** Exact archives of 0.5.0 can still be read. Lossy archives, exact archives of versions before 0.5.0, and archives of Dump V1 files are refused with `ArchiveFromEarlierVersion`.
-- **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two dumps. mzDiff compares the mzML files themselves and shows what differs.
+- **Restore older archives with the version that wrote them.** This version reads its own archives and the exact ones of 0.5.0. It refuses lossy archives of earlier versions, exact archives from before 0.5.0, and archives of Dump V1 files, with the error `ArchiveFromEarlierVersion`.
+- **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two Dump V1 files. mzDiff compares the mzML files themselves and shows what differs.
+- **Look for `document bytes` in scripts that read what the commands print.** `encode` called this line `source bytes`, and `decode` called it `output bytes`. The JSON of `inspect` no longer has `kind`, `codec`, and `stream_bytes`.
 
 ### Changed
 
 - **Lossy archives** (`encode --lossy`):
-  - They are 10% to 50% smaller on most files. On files with little spectra data they could be larger than the exact archive before.
-  - An intensity changes by at most 0.025% and keeps its sign. The limit used to depend on the largest value of its array, and arrays with a negative value stayed exact. The limit for m/z is the same as before.
-  - Every array in zlib is stored by its values, such as ion mobility and chromatograms, and comes back with the same ones.
-  - An array that cannot be decoded, an index that is wrong, and a checksum that is wrong no longer stop the command. The array and the index stay as they are, and the restored file gets a checksum that fits.
-- **Exact archives** are a little faster to write and to read, most of all on CPUs without AVX2, and take less memory.
-- **`encode`** takes a file of any name. It took one that does not end in `.mzML` for a Dump V1 file.
-- **`inspect`** prints the mode and the two sizes, without `kind`, `codec`, and `stream bytes`.
-- **Messages** name the file that an error is about.
-- **An existing output** is replaced by a plain rename. That takes longer on btrfs and ext4, which write the new file out first, but there is no moment without a file of that name.
-- **Benchmark**: the pages show the archives of mzML files only. The numbers are those of 0.5.0. MScompress is compared by the values it restores.
+  - They are smaller on most files. Before, the archive of a file with few peaks could be larger than the exact one.
+  - An intensity changes by at most 0.025% and keeps its sign. Before, the limit depended on the largest value of its array and was wider. The limit for m/z is the same.
+  - Ion mobility, chromatograms, and all other arrays in zlib take less space too. They come back with the same values, and with new zlib data.
+  - An array that cannot be decoded, a wrong index, and a wrong checksum no longer stop the command. The array and the index stay as they are, and the restored file gets a checksum that fits.
+- **Speed and memory** (`encode`, `decode`): both modes are faster, above all on CPUs without AVX2. The exact mode needs less memory. The lossy mode needs somewhat more.
+- **Command line**:
+  - `encode` takes a file of any name. Before, it took one that does not end in `.mzML` for a Dump V1 file.
+  - Options can stand before the file as well as after it.
+  - An error names the file that it is about.
+  - mzarc ends with status 1 when it gets no command.
+- **Existing outputs** (`encode`, `decode`): the old file stays in place until the new one is complete, even when the command is killed. On btrfs and ext4, replacing a file takes longer because of that.
+- **Program size**: the program is less than half as large.
 
 ### Removed
 
-- **Dump V1**: the commands `dump`, `dump-inspect`, `validate`, and `validate-adversarial`, Dump V1 files as the input of `encode`, and their archives.
-- **Options that only applied to Dump V1**: `--intensity-quant`, `--verbose-blocks`, `--verbose-timing`, `--mz-rans-min-gain`, and `--intensity-rans-min-gain`, and `--blocks` of `inspect`.
-- **Build options and steps**: `-Dexact-v3` and `zig build check-fixture`.
+- **Dump V1** (`dump`, `dump-inspect`, `validate-adversarial`): these commands are gone, and `encode` no longer takes Dump V1 files. The options that only served them went too: `--intensity-quant`, `--mz-rans-min-gain`, `--intensity-rans-min-gain`, `--verbose-blocks`, `--verbose-timing`, and `--blocks`.
+- **Build option** (`-Dexact-v3`): there is only one kind of program. It uses AVX2 on CPUs that have it.
 
 ## [0.5.0] - 2026-12-05
 
