@@ -187,6 +187,8 @@ pub const Encoder = struct {
     sequence: std.ArrayList(u8) = .empty,
     run_section: std.ArrayList(u8) = .empty,
     column_section: std.ArrayList(u8) = .empty,
+    column_bodies: std.ArrayList(u8) = .empty,
+    float_lists: [6]std.ArrayList(u8) = @splat(.empty),
 
     const NO_RUN = std.math.maxInt(u32);
 
@@ -266,6 +268,8 @@ pub const Encoder = struct {
         self.sequence.deinit(allocator);
         self.run_section.deinit(allocator);
         self.column_section.deinit(allocator);
+        self.column_bodies.deinit(allocator);
+        for (&self.float_lists) |*list| list.deinit(allocator);
     }
 
     pub fn addText(self: *Encoder, text: []const u8) !void {
@@ -350,11 +354,11 @@ pub const Encoder = struct {
 
         self.column_section.clearRetainingCapacity();
         try putVarint(allocator, &self.column_section, self.columns.items.len);
-        var bodies: std.ArrayList(u8) = .empty;
-        defer bodies.deinit(allocator);
+        const bodies = &self.column_bodies;
+        bodies.clearRetainingCapacity();
         for (self.columns.items) |*column| {
             const start = bodies.items.len;
-            const kind = try self.codeColumn(column, &bodies);
+            const kind = try self.codeColumn(column, bodies);
             try putVarint(allocator, &self.column_section, @intFromEnum(kind));
             try putVarint(allocator, &self.column_section, bodies.items.len - start);
         }
@@ -446,19 +450,20 @@ pub const Encoder = struct {
 
     fn codeFloats(self: *Encoder, text: []const u8, known: ?Bits, out: *std.ArrayList(u8)) !?Bits {
         const allocator = self.allocator;
-        var parts: [3]std.ArrayList(u8) = @splat(.empty);
-        defer for (&parts) |*part| part.deinit(allocator);
+        for (&self.float_lists) |*list| list.clearRetainingCapacity();
+        const parts = self.float_lists[0..3];
         const layouts = &parts[0];
         const digits = &parts[1];
         const values = &parts[2];
-        var escaped: std.ArrayList(u8) = .empty;
-        defer escaped.deinit(allocator);
+        const escaped = &self.float_lists[3];
+        const plain = &self.float_lists[4];
+        const planes = &self.float_lists[5];
         var narrow: usize = 0;
         var words = std.mem.tokenizeScalar(u8, text, '\n');
         while (words.next()) |number| {
             const float = numbers.parse(number) orelse {
                 try layouts.append(allocator, ESCAPED);
-                try putVarint(allocator, &escaped, number.len);
+                try putVarint(allocator, escaped, number.len);
                 try escaped.appendSlice(allocator, number);
                 continue;
             };
@@ -473,32 +478,29 @@ pub const Encoder = struct {
         var bits: Bits = .{};
         const wide = narrow == 0;
         if (wide or narrow == digits.items.len) {
-            var planes: std.ArrayList(u8) = .empty;
-            defer planes.deinit(allocator);
             if (known) |last| {
                 if (last.planes and last.wide == wide) {
-                    try arrangePlanes(allocator, values.items, last, &planes);
-                    std.mem.swap(std.ArrayList(u8), values, &planes);
+                    try arrangePlanes(allocator, values.items, last, planes);
+                    std.mem.swap(std.ArrayList(u8), values, planes);
                     bits = last;
                 }
             } else {
-                const plain = try allocator.dupe(u8, values.items);
-                defer allocator.free(plain);
-                var size = try self.deflatedSize(plain);
+                try plain.appendSlice(allocator, values.items);
+                var size = try self.deflatedSize(plain.items);
                 for ([_]bool{ false, true }) |differences| {
                     const candidate: Bits = .{ .planes = true, .differences = differences, .wide = wide };
-                    try arrangePlanes(allocator, plain, candidate, &planes);
+                    try arrangePlanes(allocator, plain.items, candidate, planes);
                     const smaller = try self.deflatedSize(planes.items);
                     if (smaller >= size) continue;
                     size = smaller;
                     bits = candidate;
-                    std.mem.swap(std.ArrayList(u8), values, &planes);
+                    std.mem.swap(std.ArrayList(u8), values, planes);
                 }
             }
         }
         try putVarint(allocator, out, layouts.items.len);
         try out.append(allocator, @bitCast(bits));
-        for (&parts) |*part| {
+        for (parts) |part| {
             try putVarint(allocator, out, part.items.len);
             try out.appendSlice(allocator, part.items);
         }
@@ -817,6 +819,28 @@ test "[regression] - [text]: numbers in ever new places keep little memory" {
         encoder.startBlock();
     }
     try std.testing.expectEqual(64, encoder.columns.items.len);
+}
+
+test "[regression] - [text]: a block like the last ones allocates nothing" {
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    const compressor = try std.testing.allocator.create(Compressor);
+    defer std.testing.allocator.destroy(compressor);
+    var encoder: Encoder = try .init(counting.allocator(), compressor);
+    defer encoder.deinit();
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    for (0..300) |k| {
+        const value = @sqrt(@as(f64, @floatFromInt(k + 2)));
+        try text.writer.print("<p index=\"{d}\" wide=\"{d}\" narrow=\"{d}\"/>\n", .{ k, value, @as(f32, @floatCast(value)) });
+    }
+    var before: usize = 0;
+    for (0..2 * TRIAL_BLOCKS + 2) |block| {
+        if (block == TRIAL_BLOCKS + 2) before = counting.allocations;
+        try encoder.addText(text.written());
+        _ = try encoder.finishBlock();
+        encoder.startBlock();
+    }
+    try std.testing.expectEqual(before, counting.allocations);
 }
 
 test "[edge] - [text]: with every column taken, a number in a new place stays in its run" {
