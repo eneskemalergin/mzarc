@@ -13,5 +13,5 @@
             .hash = "zipir-0.5.0-_67xOafuLwDpZ_4RsXCEALtOFwfoSvbatZCXKyGMbOsB",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "test", "tools/smoke_test.sh", "LICENSE", "NOTICE", "README.md", "CHANGELOG.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "tools/smoke_test.sh", "LICENSE", "NOTICE", "README.md", "CHANGELOG.md" },
 }

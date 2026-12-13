@@ -182,7 +182,9 @@ test "[property] - [numbers]: a float prints as the text it was taken for" {
         "999.96",           "1e09",                "0.00000000000000000000000000000001234", "2.5e-38",            "1.7976931e+30",
         "0.1",              "4611686018427387904", "1.5e0030",                              "1e-0001",
     }) |text| try expectPrints(text);
-    for ([_][]const u8{ "05.5", "1.", "0", "0.0", "1e", "1e+", "1e00001", "12345678901234567890", "9007199254740993", "1e300", "1e-300" }) |text| {
+    for ([_][]const u8{
+        "05.5", "1.", "0", "0.0", "1e", "1e+", "1e00001", "12345678901234567890", "9007199254740993", "1e300", "1e-300",
+    }) |text| {
         try std.testing.expectEqual(null, parse(text));
     }
 }
@@ -230,7 +232,8 @@ test "[edge] - [numbers]: digits round half to even, and refuse what the text ha
         .{ .value = 0x1p-149, .digits = 2, .text = null },
     }) |case| {
         var buffer: [MAX_TEXT]u8 = undefined;
-        const got = print(&buffer, .{ .bits = @bitCast(case.value), .digits = case.digits, .layout = .{ .is_wide = true, .notation = .small_e } });
+        const layout: Layout = .{ .is_wide = true, .notation = .small_e };
+        const got = print(&buffer, .{ .bits = @bitCast(case.value), .digits = case.digits, .layout = layout });
         if (case.text) |text| try std.testing.expectEqualStrings(text, got.?) else try std.testing.expectEqual(null, got);
     }
 }

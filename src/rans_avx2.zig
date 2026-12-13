@@ -22,7 +22,14 @@ const Words = [*]align(1) u16;
 
 // --- Order 0 ---
 
-export fn mzarc_rans_encode_0(states: *[STATES_0]u32, symbols: *const [256]u32, input: [*]const u8, len: usize, words: Words, top: usize) callconv(.c) usize {
+export fn mzarc_rans_encode_0(
+    states: *[STATES_0]u32,
+    symbols: *const [256]u32,
+    input: [*]const u8,
+    len: usize,
+    words: Words,
+    top: usize,
+) callconv(.c) usize {
     var vectors: [STATES_0 / 8]V8 = @bitCast(states.*);
     var word = top;
     var i = len;
@@ -40,7 +47,15 @@ export fn mzarc_rans_encode_0(states: *[STATES_0]u32, symbols: *const [256]u32, 
     return word;
 }
 
-export fn mzarc_rans_decode_0(states: *[STATES_0]u32, table: *const rans.DecodeTable, body: [*]const u8, start: usize, limit: usize, out: [*]u8, len: usize) callconv(.c) usize {
+export fn mzarc_rans_decode_0(
+    states: *[STATES_0]u32,
+    table: *const rans.DecodeTable,
+    body: [*]const u8,
+    start: usize,
+    limit: usize,
+    out: [*]u8,
+    len: usize,
+) callconv(.c) usize {
     var vectors: [STATES_0 / 8]V8 = @bitCast(states.*);
     var at = start;
     var i: usize = 0;
@@ -57,7 +72,14 @@ export fn mzarc_rans_decode_0(states: *[STATES_0]u32, table: *const rans.DecodeT
 
 // --- Order 1 ---
 
-export fn mzarc_rans_encode_1(states: *[STATES_1]u32, symbols: *const [CONTEXTS][256]u32, input: [*]const u8, stretch: usize, words: Words, top: usize) callconv(.c) usize {
+export fn mzarc_rans_encode_1(
+    states: *[STATES_1]u32,
+    symbols: *const [CONTEXTS][256]u32,
+    input: [*]const u8,
+    stretch: usize,
+    words: Words,
+    top: usize,
+) callconv(.c) usize {
     var vectors: [STATES_1 / 8]V8 = @bitCast(states.*);
     var word = top;
     var i = stretch;
@@ -81,7 +103,15 @@ export fn mzarc_rans_encode_1(states: *[STATES_1]u32, symbols: *const [CONTEXTS]
     return word;
 }
 
-export fn mzarc_rans_decode_1(states: *[STATES_1]u32, tables: *const [CONTEXTS]rans.DecodeTable, body: [*]const u8, start: usize, limit: usize, out: [*]u8, stretch: usize) callconv(.c) usize {
+export fn mzarc_rans_decode_1(
+    states: *[STATES_1]u32,
+    tables: *const [CONTEXTS]rans.DecodeTable,
+    body: [*]const u8,
+    start: usize,
+    limit: usize,
+    out: [*]u8,
+    stretch: usize,
+) callconv(.c) usize {
     const entries_of: [*]const u32 = @ptrCast(tables);
     var vectors: [STATES_1 / 8]V8 = @bitCast(states.*);
     var before: [STATES_1 / 8]V8 = @splat(@splat(0));

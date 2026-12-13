@@ -10,7 +10,6 @@ const std = @import("std");
 const zipir = @import("zipir");
 const rans = @import("rans.zig");
 
-const Allocator = std.mem.Allocator;
 pub const Deflate = zipir.deflate;
 
 pub const MAX_CODED = 1 + rans.CONTEXTS * rans.TABLE_BYTES + 6 * rans.STATES_1 + 2 * GENERIC_BYTES + 2;
@@ -45,18 +44,18 @@ pub const StreamTables = struct {
 };
 
 pub const Encoder = struct {
-    gpa: Allocator,
+    allocator: std.mem.Allocator,
     compressor: *Deflate.Compressor,
     deflated: std.Io.Writer.Allocating,
 
     const Choice = struct { tag: Tag, size: f64 };
 
-    pub fn init(gpa: Allocator) !Encoder {
-        return .{ .gpa = gpa, .compressor = try gpa.create(Deflate.Compressor), .deflated = .init(gpa) };
+    pub fn init(allocator: std.mem.Allocator) !Encoder {
+        return .{ .allocator = allocator, .compressor = try allocator.create(Deflate.Compressor), .deflated = .init(allocator) };
     }
 
     pub fn deinit(self: *Encoder) void {
-        self.gpa.destroy(self.compressor);
+        self.allocator.destroy(self.compressor);
         self.deflated.deinit();
     }
 
@@ -102,7 +101,7 @@ pub const Encoder = struct {
         }
 
         const start = out.items.len;
-        try out.appendNTimes(self.gpa, undefined, HEADER_BYTES);
+        try out.appendNTimes(self.allocator, undefined, HEADER_BYTES);
         var tag: Tag = .deflate;
         if (whole == null or choice.size <= 1.02 * @as(f64, @floatFromInt(whole.?.len))) {
             var sent: Sent = undefined;
@@ -110,7 +109,8 @@ pub const Encoder = struct {
             if (deflated_size < 1.05 * choice.size) {
                 if (whole == null) whole = try self.deflate(chunk);
                 const table_bytes: f64 = @floatFromInt(sent.bytes);
-                const price = out.items.len - start - HEADER_BYTES - sent.bytes + @as(usize, @intFromFloat(table_bytes / tables.chunksPerTable()));
+                const table_share: usize = @intFromFloat(table_bytes / tables.chunksPerTable());
+                const price = out.items.len - start - HEADER_BYTES - sent.bytes + table_share;
                 if (whole.?.len <= price) tag = .deflate;
             }
             switch (tag) {
@@ -121,7 +121,7 @@ pub const Encoder = struct {
             }
         }
         switch (tag) {
-            .deflate => try out.appendSlice(self.gpa, whole.?),
+            .deflate => try out.appendSlice(self.allocator, whole.?),
             .order_0, .order_1 => tables.sent += 1,
             .order_0_again, .order_1_again => tables.reused += 1,
         }
@@ -131,7 +131,14 @@ pub const Encoder = struct {
         std.mem.writeInt(u32, header[5..9], @intCast(out.items.len - start - HEADER_BYTES), .little);
     }
 
-    fn chooseRans(len: usize, tables: *const StreamTables, counts: *const [1]rans.Counts, pairs: *const [rans.CONTEXTS]rans.Counts, entropy: f64, table_price: f64) Choice {
+    fn chooseRans(
+        len: usize,
+        tables: *const StreamTables,
+        counts: *const [1]rans.Counts,
+        pairs: *const [rans.CONTEXTS]rans.Counts,
+        entropy: f64,
+        table_price: f64,
+    ) Choice {
         if (len < rans.MIN_ORDER_1) return .{ .tag = .order_0, .size = std.math.inf(f64) };
         var order_0: Choice = .{ .tag = .order_0, .size = entropy + table_price };
         if (tables.order_0) |*known| {
@@ -148,14 +155,23 @@ pub const Encoder = struct {
 
     const Sent = struct { frequencies: [rans.CONTEXTS]rans.Frequencies, bytes: usize };
 
-    fn appendRans(self: *Encoder, out: *std.ArrayList(u8), wanted: Tag, tables: *const StreamTables, chunk: []const u8, counts: *const [1]rans.Counts, pairs: *const [rans.CONTEXTS]rans.Counts, sent: *Sent) !Tag {
+    fn appendRans(
+        self: *Encoder,
+        out: *std.ArrayList(u8),
+        wanted: Tag,
+        tables: *const StreamTables,
+        chunk: []const u8,
+        counts: *const [1]rans.Counts,
+        pairs: *const [rans.CONTEXTS]rans.Counts,
+        sent: *Sent,
+    ) !Tag {
         const start = out.items.len;
         var tag = wanted;
         switch (wanted) {
             .deflate => unreachable,
             .order_0 => {
                 sent.frequencies[0] = rans.normalize(&counts[0]);
-                try appendTable(self.gpa, out, &sent.frequencies[0]);
+                try appendTable(self.allocator, out, &sent.frequencies[0]);
             },
             .order_0_again => sent.frequencies[0] = tables.order_0.?[0],
             .order_1, .order_1_again => {
@@ -164,27 +180,27 @@ pub const Encoder = struct {
                     sent.frequencies = tables.order_1.?;
                 } else {
                     tag = .order_1;
-                    try out.append(self.gpa, 0);
+                    try out.append(self.allocator, 0);
                     for (&sent.frequencies, &of_states, 0..) |*frequencies, *row, c| {
                         frequencies.* = rans.normalize(row);
                         if (std.mem.allEqual(u32, row, 0)) continue;
                         out.items[start] |= @as(u8, 1) << @intCast(c);
-                        try appendTable(self.gpa, out, frequencies);
+                        try appendTable(self.allocator, out, frequencies);
                     }
                 }
             },
         }
         sent.bytes = out.items.len - start;
         const second = tag == .order_1 or tag == .order_1_again;
-        const body = try out.addManyAsSlice(self.gpa, rans.bodyBound(if (second) rans.STATES_1 else rans.STATES_0, chunk.len));
+        const body = try out.addManyAsSlice(self.allocator, rans.bodyBound(if (second) rans.STATES_1 else rans.STATES_0, chunk.len));
         const len = if (second) rans.encode1(chunk, &sent.frequencies, body) else rans.encode0(chunk, &sent.frequencies[0], body);
         out.shrinkRetainingCapacity(start + sent.bytes + len);
         return tag;
     }
 };
 
-fn appendTable(gpa: Allocator, out: *std.ArrayList(u8), frequencies: *const rans.Frequencies) !void {
-    const bytes = try out.addManyAsArray(gpa, rans.TABLE_BYTES);
+fn appendTable(allocator: std.mem.Allocator, out: *std.ArrayList(u8), frequencies: *const rans.Frequencies) !void {
+    const bytes = try out.addManyAsArray(allocator, rans.TABLE_BYTES);
     for (frequencies, 0..) |frequency, i| std.mem.writeInt(u16, bytes[2 * i ..][0..2], frequency, .little);
 }
 
@@ -238,26 +254,26 @@ fn repeatedShare(chunk: []const u8) f64 {
 }
 
 pub const Decoder = struct {
-    gpa: Allocator,
+    allocator: std.mem.Allocator,
     order_0: ?*rans.DecodeTable = null,
     order_1: ?*[rans.CONTEXTS]rans.DecodeTable = null,
 
     pub fn deinit(self: *Decoder) void {
-        if (self.order_0) |table| self.gpa.destroy(table);
-        if (self.order_1) |tables| self.gpa.destroy(tables);
+        if (self.order_0) |table| self.allocator.destroy(table);
+        if (self.order_1) |tables| self.allocator.destroy(tables);
     }
 
     pub fn decode(self: *Decoder, inflater: *Deflate.SliceDecoder, tag: u8, coded: []const u8, out: []u8) !void {
         switch (std.enums.fromInt(Tag, tag) orelse return error.InvalidChunk) {
             .deflate => if (try inflater.decode(coded, out) != out.len) return error.InvalidChunk,
             .order_0 => {
-                if (self.order_0 == null) self.order_0 = try self.gpa.create(rans.DecodeTable);
+                if (self.order_0 == null) self.order_0 = try self.allocator.create(rans.DecodeTable);
                 if (coded.len < rans.TABLE_BYTES) return error.InvalidChunk;
                 try rans.buildTable(coded[0..rans.TABLE_BYTES], self.order_0.?);
                 try rans.decode0(coded[rans.TABLE_BYTES..], self.order_0.?, out);
             },
             .order_1 => {
-                if (self.order_1 == null) self.order_1 = try self.gpa.create([rans.CONTEXTS]rans.DecodeTable);
+                if (self.order_1 == null) self.order_1 = try self.allocator.create([rans.CONTEXTS]rans.DecodeTable);
                 if (coded.len == 0 or coded[0] >> rans.CONTEXTS != 0) return error.InvalidChunk;
                 var at: usize = 1;
                 for (self.order_1.?, 0..) |*table, c| {
@@ -279,8 +295,8 @@ pub const Decoder = struct {
 
 // --- Tests ---
 
-fn testChunk(gpa: Allocator, random: std.Random, len: usize, shape: usize) ![]u8 {
-    const chunk = try gpa.alloc(u8, len);
+fn testChunk(allocator: std.mem.Allocator, random: std.Random, len: usize, shape: usize) ![]u8 {
+    const chunk = try allocator.alloc(u8, len);
     var last: u8 = 0;
     for (chunk, 0..) |*byte, i| {
         byte.* = switch (shape) {
@@ -295,26 +311,30 @@ fn testChunk(gpa: Allocator, random: std.Random, len: usize, shape: usize) ![]u8
 }
 
 test "[property] - [chunks]: come back through every tag, and short ones cost no table" {
-    const gpa = std.testing.allocator;
+    const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(62);
-    var encoder: Encoder = try .init(gpa);
+    var encoder: Encoder = try .init(allocator);
     defer encoder.deinit();
-    const inflater = try gpa.create(Deflate.SliceDecoder);
-    defer gpa.destroy(inflater);
+    const inflater = try allocator.create(Deflate.SliceDecoder);
+    defer allocator.destroy(inflater);
     inflater.* = .{};
-    var decoder: Decoder = .{ .gpa = gpa };
+    var decoder: Decoder = .{ .allocator = allocator };
     defer decoder.deinit();
     var tables: StreamTables = .{};
     var coded: std.ArrayList(u8) = .empty;
-    defer coded.deinit(gpa);
+    defer coded.deinit(allocator);
     var seen: std.EnumSet(Tag) = .initEmpty();
     const Shaped = struct { usize, usize };
-    for ([_]Shaped{ .{ 1, 0 }, .{ 5, 1 }, .{ 191, 2 }, .{ 192, 3 }, .{ 4000, 0 }, .{ 60_000, 1 }, .{ 150, 1 }, .{ 131_072, 2 }, .{ 150, 2 }, .{ 70_000, 3 }, .{ 524_288, 0 }, .{ 100, 1 }, .{ 200_000, 2 } }) |shaped| {
+    for ([_]Shaped{
+        .{ 1, 0 },       .{ 5, 1 },   .{ 191, 2 },     .{ 192, 3 }, .{ 4000, 0 },
+        .{ 60_000, 1 },  .{ 150, 1 }, .{ 131_072, 2 }, .{ 150, 2 }, .{ 70_000, 3 },
+        .{ 524_288, 0 }, .{ 100, 1 }, .{ 200_000, 2 },
+    }) |shaped| {
         const len, const shape = shaped;
-        const chunk = try testChunk(gpa, prng.random(), len, shape);
-        defer gpa.free(chunk);
-        const out = try gpa.alloc(u8, len);
-        defer gpa.free(out);
+        const chunk = try testChunk(allocator, prng.random(), len, shape);
+        defer allocator.free(chunk);
+        const out = try allocator.alloc(u8, len);
+        defer allocator.free(out);
         for (0..2) |_| {
             coded.clearRetainingCapacity();
             try encoder.encode(&coded, 0, &tables, chunk);
@@ -331,23 +351,23 @@ test "[property] - [chunks]: come back through every tag, and short ones cost no
 }
 
 test "[regression] - [chunks]: known tables are used only when they hold what each state begins with" {
-    const gpa = std.testing.allocator;
+    const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(64);
-    var encoder: Encoder = try .init(gpa);
+    var encoder: Encoder = try .init(allocator);
     defer encoder.deinit();
-    const inflater = try gpa.create(Deflate.SliceDecoder);
-    defer gpa.destroy(inflater);
+    const inflater = try allocator.create(Deflate.SliceDecoder);
+    defer allocator.destroy(inflater);
     inflater.* = .{};
-    var decoder: Decoder = .{ .gpa = gpa };
+    var decoder: Decoder = .{ .allocator = allocator };
     defer decoder.deinit();
     var tables: StreamTables = .{};
     var coded: std.ArrayList(u8) = .empty;
-    defer coded.deinit(gpa);
+    defer coded.deinit(allocator);
     for ([_]usize{ 1000, 1000, 1001 }, [_]Tag{ .order_1, .order_1_again, .order_1 }) |stretch, tag| {
-        const chunk = try testChunk(gpa, prng.random(), stretch * rans.STATES_1, 2);
-        defer gpa.free(chunk);
-        const out = try gpa.alloc(u8, chunk.len);
-        defer gpa.free(out);
+        const chunk = try testChunk(allocator, prng.random(), stretch * rans.STATES_1, 2);
+        defer allocator.free(chunk);
+        const out = try allocator.alloc(u8, chunk.len);
+        defer allocator.free(out);
         coded.clearRetainingCapacity();
         try encoder.encode(&coded, 1, &tables, chunk);
         try std.testing.expectEqual(tag, @as(Tag, @enumFromInt(coded.items[0])));
@@ -357,22 +377,22 @@ test "[regression] - [chunks]: known tables are used only when they hold what ea
 }
 
 test "[fuzz] - [chunks]: a damaged one is refused or read as other bytes" {
-    const gpa = std.testing.allocator;
+    const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(63);
     const random = prng.random();
-    var encoder: Encoder = try .init(gpa);
+    var encoder: Encoder = try .init(allocator);
     defer encoder.deinit();
-    const inflater = try gpa.create(Deflate.SliceDecoder);
-    defer gpa.destroy(inflater);
+    const inflater = try allocator.create(Deflate.SliceDecoder);
+    defer allocator.destroy(inflater);
     inflater.* = .{};
     var coded: std.ArrayList(u8) = .empty;
-    defer coded.deinit(gpa);
+    defer coded.deinit(allocator);
     var out: [3000]u8 = undefined;
     for (0..400) |round| {
-        const chunk = try testChunk(gpa, random, 1 + random.uintLessThan(usize, out.len), round % 4);
-        defer gpa.free(chunk);
+        const chunk = try testChunk(allocator, random, 1 + random.uintLessThan(usize, out.len), round % 4);
+        defer allocator.free(chunk);
         var tables: StreamTables = .{};
-        var decoder: Decoder = .{ .gpa = gpa };
+        var decoder: Decoder = .{ .allocator = allocator };
         defer decoder.deinit();
         coded.clearRetainingCapacity();
         try encoder.encode(&coded, round % 2, &tables, chunk);

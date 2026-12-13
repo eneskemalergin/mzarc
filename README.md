@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0" /></a>
-  <a href="#format-and-validation"><img src="https://img.shields.io/badge/status-research%20prototype-C17D10?style=flat-square" alt="Research prototype" /></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/status-research%20prototype-C17D10?style=flat-square" alt="Research prototype" /></a>
   <a href="CHANGELOG.md#050---2026-12-05"><img src="https://img.shields.io/badge/version-0.5.0-8B5CF6?style=flat-square" alt="Version 0.5.0" /></a>
   <a href="https://github.com/eneskemalergin/mzarc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/mzarc/ci.yml?event=pull_request&amp;style=flat-square&amp;logo=github&amp;label=CI" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4B9D6E?style=flat-square" alt="MIT License" /></a>
@@ -44,7 +44,7 @@ mzML -> mzarc encode -> .mzarc -> mzarc decode -> the same mzML
 ```
 
 - **Exact mode**, the default, restores the file byte for byte, whatever it holds.
-- **Lossy mode** (`--lossy`) makes smaller archives by rounding the m/z and intensity values of the spectra within [stated limits](#format-and-validation). Everything else stays as it was: metadata, identifiers, other arrays, chromatograms, and XML text. m/z arrays whose values are f32 stored as f64, as many instruments write them, come back exact. The restored document carries no marker of the lossy step; only the archive records it, so keep or label lossy files yourself.
+- **Lossy mode** (`--lossy`) makes smaller archives by rounding the peaks of the spectra within [stated limits](#how-it-works). Everything else stays as it was: metadata, identifiers, other arrays, chromatograms, and XML text. The restored file does not say that it was rounded; only the archive does, so keep or label lossy files yourself.
 
 mzarc runs on one thread. It reads mzML through [zmz](https://github.com/eneskemalergin/zmz), a Zig library for mass spectrometry formats. The archive format is under development, so no mode is use-ready yet.
 
@@ -64,15 +64,15 @@ Archive an mzML file, check the archive, and restore the file. `inspect` reads t
 ./zig-out/bin/mzarc decode input.mzarc -o restored.mzML
 ```
 
-`--lossy` makes the smaller archive with rounded values. The other two commands read both kinds:
+`--lossy` makes the smaller archive with rounded peaks. The other two commands read both kinds:
 
 ```bash
 ./zig-out/bin/mzarc encode input.mzML -o input.lossy.mzarc --lossy
 ```
 
-Lossy `encode` refuses an array whose values do not match its declared length, and names the spectrum and the array. [mzDiff](https://github.com/eneskemalergin/mzDiff) shows what differs between two mzML files.
+[mzDiff](https://github.com/eneskemalergin/mzDiff) shows what differs between two mzML files.
 
-The release build is a stripped program of 0.8 MB for the baseline CPU of the host's architecture. On x86-64 it uses AVX2 where the CPU has it, with the same results. Run `zig build` for a Debug build with symbols.
+The release build is a stripped program of 0.7 MB for the baseline CPU of the host's architecture. On x86-64 it uses AVX2 where the CPU has it, with the same results. Run `zig build` for a Debug build with symbols.
 
 ## Benchmark
 
@@ -105,17 +105,21 @@ The release build is a stripped program of 0.8 MB for the baseline CPU of the ho
   </picture>
 </p>
 
-Every tool ran in the same batch on one shared host, so the comparison is fair within an input; absolute speeds move with the host's load, which each report records.
+The numbers are those of version 0.5.0. Every tool ran in the same batch on one shared host, so the comparison is fair within an input; absolute speeds move with the host's load, which each report records.
 
-## Format and validation
+## How it works
 
-An exact archive holds the file as a stream of blocks. Each block separates the text of the document, the numbers in it, and its arrays, and codes each with what suits it: a dictionary of repeated text, columns of numbers, byte planes, rANS, and deflate. A block covers 512 KiB of the file, so memory depends on neither the file's size nor that of its arrays.
+An **exact archive** holds the file as a stream of blocks of 512 KiB. A block separates the text of the document, the numbers in it, and its arrays, and codes each with what suits it: a dictionary of repeated text, columns of numbers, byte planes, rANS, and deflate. Memory depends on neither the size of the file nor that of its arrays.
 
-A lossy archive rounds a 64-bit m/z value to the nearest 0.000002 Da, an error of at most 0.000001 Da plus f64 rounding. It places an intensity on one of 16,384 levels of `log1p(intensity)`, spread from zero to the largest value of its array. The error of `1 + intensity` is about 0.54% at most, for the largest values an f32 can hold, and smaller the smaller that largest value is. Arrays that do not fit this, such as those with negative intensities, stay exact, and 32-bit m/z arrays always do. `decode` writes `encodedLength`, the index offsets, and `fileChecksum` for the new byte positions.
+A **lossy archive** holds the same document with rounded peaks, in the same blocks:
+
+- An intensity keeps its first 12 binary digits, so it changes by at most 0.025%, and a count below 4,096 not at all.
+- A 64-bit m/z goes to the nearest 0.000002 Da, so it changes by at most 0.000001 Da. It stays exact where all values of its array are 32-bit values stored as 64-bit ones, as many instruments write them. 32-bit m/z arrays always stay exact.
+- Arrays that the file holds in zlib are stored without it, whatever they are, because zlib hides their values from the compressor. `decode` compresses them again, and writes the lengths, the index, and the checksum that fit.
 
 A command that fails leaves the output file that was there. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
 
-Format 1.0 is not use-ready yet. Archives may have to be made again after an update. Exact and lossy archives that earlier versions wrote still decode. Archives of Dump V1 files, which versions up to 0.5.0 wrote, are refused with `ArchiveFromEarlierVersion`; restore them with one of those versions.
+The format is 1.0, and not use-ready yet: archives may have to be made again after an update. Of the archives that earlier versions wrote, the exact ones of 0.5.0 can be read. The others are refused with `ArchiveFromEarlierVersion`; restore them with the version that wrote them.
 
 The CI workflow runs the Debug and ReleaseFast gates on Ubuntu (x86-64) and macOS (Apple Silicon). Windows and Linux on Arm are not supported claims.
 
@@ -128,7 +132,7 @@ zig build test --summary all
 zig build ci --release=fast --summary all
 ```
 
-The combined release gate runs the tests in ReleaseFast. Then it exercises exact and lossy round trips with the stripped binary, checks that damaged archives, inputs, and arguments are refused, and runs every command on a file larger than the memory it is given. It does not require Python or local mzML data.
+The combined gate runs the tests, and then checks the installed program: round trips, what it prints and refuses, and that every command works on a file larger than the memory it is given. It does not require Python or local mzML data.
 
 The local comparison needs the peers in the [tool notes](tools/README.md), the plotting environment from `bench/setup.sh`, and a local copy of each mzML input; [bench/README.md](bench/README.md#run-it) gives the commands:
 
@@ -140,7 +144,7 @@ Repository responsibilities stay narrow:
 
 ```text
 src/         The compressor and the command
-test/        Tests and their two mzML files
+tests/       Tests and their files
 tools/       Smoke test and peer-build commands
 validation/  Comparison of two mzML files, which the benchmark checks archives with
 bench/       Benchmark harness, per-input reports and rows, and summary figures
@@ -154,7 +158,7 @@ The Zig source package contains the binary build, its tests, the license, and re
 
 Current directions include:
 
-- Compress the other open formats that zmz reads, MGF and imzML.
+- Compress other open formats, MGF and imzML, as well as mzML.
 - A codec for single spectra, in the place of MS-Numpress, for other programs to use as a library.
 - Finish supported-host memory and release checks before declaring `.mzarc` use-ready.
 - Broaden correctness, performance, and memory checks across acquisition shapes, file sizes, and supported hosts.

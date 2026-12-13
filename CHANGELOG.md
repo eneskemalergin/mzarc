@@ -6,18 +6,24 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-mzarc is a file compressor for mzML files, and only that. The second path, through Dump V1 files, is gone, and the exact mode is written anew with much less code. The program has 0.8 MB instead of 1.9 MB.
+mzarc is a file compressor for mzML files, and only that. The second path, through Dump V1 files, is gone, and the rest is written anew with about a third of the code. The program has 0.7 MB instead of 1.9 MB. Exact archives keep their bytes. Lossy archives are stored like the exact ones and are a good deal smaller.
 
 Two changes need action:
 
-- **Restore Dump V1 archives with version 0.5.0.** `decode` and `inspect` refuse them (`ArchiveFromEarlierVersion`). Exact and lossy archives of mzML files still decode, and new ones have the same bytes as before.
+- **Restore older archives with the version that wrote them.** Exact archives of 0.5.0 can still be read. Lossy archives, exact archives of versions before 0.5.0, and archives of Dump V1 files are refused with `ArchiveFromEarlierVersion`.
 - **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two dumps. mzDiff compares the mzML files themselves and shows what differs.
 
 ### Changed
 
-- **`encode`** takes a file of any name. It took one that does not end in `.mzML` for a Dump V1 file.
+- **Lossy archives** (`encode --lossy`):
+  - They are 10% to 50% smaller on most files. On files with little spectra data they could be larger than the exact archive before.
+  - An intensity changes by at most 0.025% and keeps its sign. The limit used to depend on the largest value of its array, and arrays with a negative value stayed exact. The limit for m/z is the same as before.
+  - Every array in zlib is stored by its values, such as ion mobility and chromatograms, and comes back with the same ones.
+  - An array that cannot be decoded, an index that is wrong, and a checksum that is wrong no longer stop the command. The array and the index stay as they are, and the restored file gets a checksum that fits.
 - **Exact archives** are a little faster to write and to read, most of all on CPUs without AVX2, and take less memory.
+- **`encode`** takes a file of any name. It took one that does not end in `.mzML` for a Dump V1 file.
 - **`inspect`** prints the mode and the two sizes, without `kind`, `codec`, and `stream bytes`.
+- **Messages** name the file that an error is about.
 - **An existing output** is replaced by a plain rename. That takes longer on btrfs and ext4, which write the new file out first, but there is no moment without a file of that name.
 - **Benchmark**: the pages show the archives of mzML files only. The numbers are those of 0.5.0. MScompress is compared by the values it restores.
 

@@ -9,8 +9,6 @@
 const std = @import("std");
 const base64 = @import("zmz").base64;
 
-const Allocator = std.mem.Allocator;
-
 pub const STREAMS = 29;
 pub const POWERS_OF_10 = [_]f64{ 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9 };
 
@@ -54,11 +52,11 @@ pub fn base64Length(len: usize) usize {
     return (len + 2) / 3 * 4;
 }
 
-pub fn appendDecoded(gpa: Allocator, list: *std.ArrayList(u8), text: []const u8) !?[]u8 {
+pub fn appendDecoded(allocator: std.mem.Allocator, list: *std.ArrayList(u8), text: []const u8) !?[]u8 {
     if (text.len == 0 or text.len % 4 != 0) return null;
     const padding: usize = if (text[text.len - 1] != '=') 0 else if (text[text.len - 2] != '=') 1 else 2;
     const start = list.items.len;
-    const bytes = try list.addManyAsSlice(gpa, text.len / 4 * 3 - padding);
+    const bytes = try list.addManyAsSlice(allocator, text.len / 4 * 3 - padding);
     const decoded = base64.decode(bytes, text) catch &.{};
     if (decoded.len == bytes.len and bytes.len != 0) return bytes;
     list.shrinkRetainingCapacity(start);
@@ -89,7 +87,14 @@ pub fn classify(bytes: []const u8, width: Width) Kind {
         .compressed => return .generic,
         .w64 => if (fits64) true else return .generic,
         .w32 => if (fits32) false else return .generic,
-        .unknown => if (zlib_header) return .generic else if (fits64 and looksLikeDoubles(bytes)) true else if (fits32) false else return .generic,
+        .unknown => if (zlib_header)
+            return .generic
+        else if (fits64 and looksLikeDoubles(bytes))
+            true
+        else if (fits32)
+            false
+        else
+            return .generic,
     };
     if (wide) return if (neverDecreases(u64, bytes)) .increasing64 else .plain64;
     return if (neverDecreases(u32, bytes)) .increasing32 else .plain32;
@@ -131,9 +136,9 @@ pub fn decimalScale(bytes: []const u8) ?u4 {
     return null;
 }
 
-pub fn decimalDifferences(gpa: Allocator, bytes: []const u8, scale: u4, out: *std.ArrayList(u32)) !bool {
+pub fn decimalDifferences(allocator: std.mem.Allocator, bytes: []const u8, scale: u4, out: *std.ArrayList(u32)) !bool {
     out.clearRetainingCapacity();
-    try out.ensureTotalCapacity(gpa, bytes.len / 8);
+    try out.ensureTotalCapacity(allocator, bytes.len / 8);
     var last: i64 = 0;
     for (std.mem.bytesAsSlice(f64, bytes)) |value| {
         const whole: i64 = @intFromFloat(@round(value * POWERS_OF_10[scale]));
@@ -151,14 +156,17 @@ pub inline fn nextDecimal(last: *i64, zigzag: u32, power: f64) f64 {
     return @as(f64, @floatFromInt(last.*)) / power;
 }
 
-pub fn appendPlanes(gpa: Allocator, streams: *[STREAMS]std.ArrayList(u8), kind: Kind, bytes: []const u8) !void {
+pub fn appendPlanes(allocator: std.mem.Allocator, streams: *[STREAMS]std.ArrayList(u8), kind: Kind, bytes: []const u8) !void {
     std.debug.assert(kind != .generic);
     const planes = streams[kind.firstStream()..][0..kind.planes()];
     const count = bytes.len / planes.len;
-    for (planes) |*plane| try plane.ensureUnusedCapacity(gpa, count);
+    for (planes) |*plane| try plane.ensureUnusedCapacity(allocator, count);
     var last: u64 = 0;
     for (0..count) |i| {
-        const value: u64 = if (planes.len == 8) std.mem.readInt(u64, bytes[8 * i ..][0..8], .little) else std.mem.readInt(u32, bytes[4 * i ..][0..4], .little);
+        const value: u64 = if (planes.len == 8)
+            std.mem.readInt(u64, bytes[8 * i ..][0..8], .little)
+        else
+            std.mem.readInt(u32, bytes[4 * i ..][0..4], .little);
         const coded = if (kind.isDifferences()) value -% last else value;
         last = value;
         for (planes, 0..) |*plane, p| plane.appendAssumeCapacity(@truncate(coded >> @intCast(8 * p)));
@@ -168,7 +176,7 @@ pub fn appendPlanes(gpa: Allocator, streams: *[STREAMS]std.ArrayList(u8), kind: 
 // --- The window of recent arrays ---
 
 pub const Window = struct {
-    gpa: Allocator,
+    allocator: std.mem.Allocator,
     ring: []u8 = &.{},
     end: usize = 0,
     entries: std.ArrayList(Entry) = .empty,
@@ -184,21 +192,21 @@ pub const Window = struct {
     const Entry = struct { start: u32, len: u32 };
     const Slot = struct { hash: u64 = 0, number: u64 = std.math.maxInt(u64) };
 
-    pub fn initIndexed(gpa: Allocator) !Window {
-        const index = try gpa.alloc(Slot, 1 << INDEX_BITS);
+    pub fn initIndexed(allocator: std.mem.Allocator) !Window {
+        const index = try allocator.alloc(Slot, 1 << INDEX_BITS);
         @memset(index, .{});
-        return .{ .gpa = gpa, .index = index };
+        return .{ .allocator = allocator, .index = index };
     }
 
     pub fn deinit(self: *Window) void {
-        self.gpa.free(self.ring);
-        self.entries.deinit(self.gpa);
-        self.gpa.free(self.index);
+        self.allocator.free(self.ring);
+        self.entries.deinit(self.allocator);
+        self.allocator.free(self.index);
     }
 
     pub fn add(self: *Window, bytes: []const u8) !void {
         std.debug.assert(bytes.len <= MAX_ARRAY_BYTES);
-        if (self.ring.len == 0) self.ring = try self.gpa.alloc(u8, MAX_LIVE_BYTES + MAX_ARRAY_BYTES);
+        if (self.ring.len == 0) self.ring = try self.allocator.alloc(u8, MAX_LIVE_BYTES + MAX_ARRAY_BYTES);
         const start = if (self.end + bytes.len <= self.ring.len) self.end else 0;
         self.end = start + bytes.len;
         while (self.oldest < self.entries.items.len) : (self.oldest += 1) {
@@ -213,7 +221,7 @@ pub const Window = struct {
             self.entries.shrinkRetainingCapacity(live.len);
             self.oldest = 0;
         }
-        try self.entries.append(self.gpa, .{ .start = @intCast(start), .len = @intCast(bytes.len) });
+        try self.entries.append(self.allocator, .{ .start = @intCast(start), .len = @intCast(bytes.len) });
         @memcpy(self.ring[start..self.end], bytes);
         self.live_bytes += bytes.len;
         if (self.index.len != 0) {
@@ -249,10 +257,10 @@ pub const Window = struct {
 // --- Tests ---
 
 test "[property] - [window]: both sides find the same bytes at every distance" {
-    const gpa = std.testing.allocator;
-    var writer: Window = try .initIndexed(gpa);
+    const allocator = std.testing.allocator;
+    var writer: Window = try .initIndexed(allocator);
     defer writer.deinit();
-    var reader: Window = .{ .gpa = gpa };
+    var reader: Window = .{ .allocator = allocator };
     defer reader.deinit();
     var prng = std.Random.DefaultPrng.init(59);
     const random = prng.random();
@@ -289,25 +297,27 @@ test "[unit] - [kinds]: follow from the declared width and the values" {
 }
 
 test "[property] - [decimals]: come back bit for bit, and a negative zero is none" {
-    const gpa = std.testing.allocator;
+    const allocator = std.testing.allocator;
     const values = [_]f64{ 121.47556, 122.25912, 128.57326, 1500.00001, 99.99999, -3.5, 0.00001 };
     const scale = decimalScale(std.mem.sliceAsBytes(&values)).?;
     try std.testing.expectEqual(5, scale);
     var differences: std.ArrayList(u32) = .empty;
-    defer differences.deinit(gpa);
-    try std.testing.expect(try decimalDifferences(gpa, std.mem.sliceAsBytes(&values), scale, &differences));
+    defer differences.deinit(allocator);
+    try std.testing.expect(try decimalDifferences(allocator, std.mem.sliceAsBytes(&values), scale, &differences));
     var last: i64 = 0;
-    for (differences.items, values) |difference, value| try std.testing.expectEqual(value, nextDecimal(&last, difference, POWERS_OF_10[scale]));
+    for (differences.items, values) |difference, value| {
+        try std.testing.expectEqual(value, nextDecimal(&last, difference, POWERS_OF_10[scale]));
+    }
     try std.testing.expectEqual(null, decimalScale(std.mem.sliceAsBytes(&[_]f64{ -0.0, 1 })));
     try std.testing.expectEqual(null, decimalScale(std.mem.sliceAsBytes(&[_]f64{ std.math.nan(f64), 1 })));
 }
 
 test "[property] - [Base64]: a text leaves the document only when its bytes encode to it again" {
-    const gpa = std.testing.allocator;
+    const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(60);
     const random = prng.random();
     var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
+    defer list.deinit(allocator);
     var raw: [300]u8 = undefined;
     var encoded: [400]u8 = undefined;
     var again: [400]u8 = undefined;
@@ -323,7 +333,7 @@ test "[property] - [Base64]: a text leaves the document only when its bytes enco
             break :blk std.mem.eql(u8, text, std.base64.standard.Encoder.encode(&again, raw[0..len]));
         } else |_| false;
         const held = list.items.len;
-        if (try appendDecoded(gpa, &list, text)) |decoded| {
+        if (try appendDecoded(allocator, &list, text)) |decoded| {
             try std.testing.expect(same);
             try std.testing.expectEqualStrings(text, std.base64.standard.Encoder.encode(&again, decoded));
         } else {

@@ -19,6 +19,7 @@ zig-pkg/
 tmp/
 temp/
 data/
+!tests/data/
 plan/
 experiments/
 

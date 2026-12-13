@@ -158,7 +158,14 @@ fn encode0With(avx2: bool, input: []const u8, frequencies: *const Frequencies, o
     return closeBody(out, &states, word, input.len + WORD_SLACK);
 }
 
-fn encodeGroups0(states: *[STATES_0]u32, symbols: *const [256]u32, input: [*]const u8, len: usize, words: [*]align(1) u16, top: usize) callconv(.c) usize {
+fn encodeGroups0(
+    states: *[STATES_0]u32,
+    symbols: *const [256]u32,
+    input: [*]const u8,
+    len: usize,
+    words: [*]align(1) u16,
+    top: usize,
+) callconv(.c) usize {
     const table = symbolTable(symbols);
     var word = top;
     var i = len;
@@ -188,7 +195,15 @@ fn decode0With(avx2: bool, body: []const u8, table: *const DecodeTable, out: []u
     try checkEnd(&states, at, limit);
 }
 
-fn decodeGroups0(states: *[STATES_0]u32, table: *const DecodeTable, body: [*]const u8, start: usize, limit: usize, out: [*]u8, len: usize) callconv(.c) usize {
+fn decodeGroups0(
+    states: *[STATES_0]u32,
+    table: *const DecodeTable,
+    body: [*]const u8,
+    start: usize,
+    limit: usize,
+    out: [*]u8,
+    len: usize,
+) callconv(.c) usize {
     var at = start;
     var i: usize = 0;
     while (i < len and at <= limit) : (i += STATES_0) {
@@ -228,7 +243,14 @@ fn encode1With(avx2: bool, input: []const u8, frequencies: *const [CONTEXTS]Freq
     return closeBody(out, &states, word, input.len + WORD_SLACK);
 }
 
-fn encodeGroups1(states: *[STATES_1]u32, symbols: *const [CONTEXTS][256]u32, input: [*]const u8, stretch: usize, words: [*]align(1) u16, top: usize) callconv(.c) usize {
+fn encodeGroups1(
+    states: *[STATES_1]u32,
+    symbols: *const [CONTEXTS][256]u32,
+    input: [*]const u8,
+    stretch: usize,
+    words: [*]align(1) u16,
+    top: usize,
+) callconv(.c) usize {
     var tables: [CONTEXTS][256]Symbol = undefined;
     for (&tables, symbols) |*table, *of_context| table.* = symbolTable(of_context);
     var word = top;
@@ -267,7 +289,15 @@ fn decode1With(avx2: bool, body: []const u8, tables: *const [CONTEXTS]DecodeTabl
     try checkEnd(&states, at, limit);
 }
 
-fn decodeGroups1(states: *[STATES_1]u32, tables: *const [CONTEXTS]DecodeTable, body: [*]const u8, start: usize, limit: usize, out: [*]u8, stretch: usize) callconv(.c) usize {
+fn decodeGroups1(
+    states: *[STATES_1]u32,
+    tables: *const [CONTEXTS]DecodeTable,
+    body: [*]const u8,
+    start: usize,
+    limit: usize,
+    out: [*]u8,
+    stretch: usize,
+) callconv(.c) usize {
     var before: [STATES_1]u8 = @splat(0);
     var at = start;
     var i: usize = 0;
@@ -366,10 +396,40 @@ fn checkEnd(states: []const u32, at: usize, limit: usize) !void {
 
 // --- AVX2 ---
 
-extern fn mzarc_rans_encode_0(states: *[STATES_0]u32, symbols: *const [256]u32, input: [*]const u8, len: usize, words: [*]align(1) u16, top: usize) callconv(.c) usize;
-extern fn mzarc_rans_decode_0(states: *[STATES_0]u32, table: *const DecodeTable, body: [*]const u8, start: usize, limit: usize, out: [*]u8, len: usize) callconv(.c) usize;
-extern fn mzarc_rans_encode_1(states: *[STATES_1]u32, symbols: *const [CONTEXTS][256]u32, input: [*]const u8, stretch: usize, words: [*]align(1) u16, top: usize) callconv(.c) usize;
-extern fn mzarc_rans_decode_1(states: *[STATES_1]u32, tables: *const [CONTEXTS]DecodeTable, body: [*]const u8, start: usize, limit: usize, out: [*]u8, stretch: usize) callconv(.c) usize;
+extern fn mzarc_rans_encode_0(
+    states: *[STATES_0]u32,
+    symbols: *const [256]u32,
+    input: [*]const u8,
+    len: usize,
+    words: [*]align(1) u16,
+    top: usize,
+) callconv(.c) usize;
+extern fn mzarc_rans_decode_0(
+    states: *[STATES_0]u32,
+    table: *const DecodeTable,
+    body: [*]const u8,
+    start: usize,
+    limit: usize,
+    out: [*]u8,
+    len: usize,
+) callconv(.c) usize;
+extern fn mzarc_rans_encode_1(
+    states: *[STATES_1]u32,
+    symbols: *const [CONTEXTS][256]u32,
+    input: [*]const u8,
+    stretch: usize,
+    words: [*]align(1) u16,
+    top: usize,
+) callconv(.c) usize;
+extern fn mzarc_rans_decode_1(
+    states: *[STATES_1]u32,
+    tables: *const [CONTEXTS]DecodeTable,
+    body: [*]const u8,
+    start: usize,
+    limit: usize,
+    out: [*]u8,
+    stretch: usize,
+) callconv(.c) usize;
 
 var avx2_state: std.atomic.Value(enum(u8) { unknown, absent, present }) = .init(.unknown);
 
@@ -422,21 +482,21 @@ fn testInput(random: std.Random, input: []u8, shape: usize) void {
 }
 
 test "[property] - [rANS]: both kinds of loops write the same body, and each reads it back" {
-    const gpa = std.testing.allocator;
+    const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(57);
     var known: std.hash.Crc32 = .init();
-    const tables = try gpa.create([CONTEXTS]DecodeTable);
-    defer gpa.destroy(tables);
+    const tables = try allocator.create([CONTEXTS]DecodeTable);
+    defer allocator.destroy(tables);
     for ([_]usize{ 0, 1, 31, 32, 33, 191, 192, 193, 250, 1000, 4097, 70_001, 300_003 }) |len| for (0..5) |shape| {
-        const input = try gpa.alloc(u8, len);
-        defer gpa.free(input);
+        const input = try allocator.alloc(u8, len);
+        defer allocator.free(input);
         testInput(prng.random(), input, shape);
-        const body = try gpa.alloc(u8, bodyBound(STATES_1, len));
-        defer gpa.free(body);
-        const again = try gpa.alloc(u8, body.len);
-        defer gpa.free(again);
-        const out = try gpa.alloc(u8, len);
-        defer gpa.free(out);
+        const body = try allocator.alloc(u8, bodyBound(STATES_1, len));
+        defer allocator.free(body);
+        const again = try allocator.alloc(u8, body.len);
+        defer allocator.free(again);
+        const out = try allocator.alloc(u8, len);
+        defer allocator.free(out);
 
         const pairs = countPairs(input);
         const of_states = if (len >= MIN_ORDER_1) countOrder1(input, &pairs) else undefined;
@@ -460,7 +520,8 @@ test "[property] - [rANS]: both kinds of loops write the same body, and each rea
                 const same = if (order == 0) encode0With(avx2, input, &of_order_0, again) else encode1With(avx2, input, &of_order_1, again);
                 try std.testing.expectEqualSlices(u8, body[0..size], again[0..same]);
                 @memset(out, 0);
-                if (order == 0) try decode0With(avx2, body[0..size], &tables[0], out) else try decode1With(avx2, body[0..size], tables, out);
+                const coded = body[0..size];
+                if (order == 0) try decode0With(avx2, coded, &tables[0], out) else try decode1With(avx2, coded, tables, out);
                 try std.testing.expectEqualSlices(u8, input, out);
             }
         }
@@ -490,7 +551,13 @@ test "[failure] - [rANS]: refuses a wrong sum of frequencies, damage, a lost wor
     var out: [input.len]u8 = undefined;
     try decode1(body[0..len], &tables, &out);
     const Fault = struct { at: usize, len: usize };
-    for ([_]Fault{ .{ .at = 2, .len = len }, .{ .at = len - 1, .len = len }, .{ .at = 0, .len = len - 2 }, .{ .at = 0, .len = 4 * STATES_1 }, .{ .at = len, .len = len + 2 } }) |fault| {
+    for ([_]Fault{
+        .{ .at = 2, .len = len },
+        .{ .at = len - 1, .len = len },
+        .{ .at = 0, .len = len - 2 },
+        .{ .at = 0, .len = 4 * STATES_1 },
+        .{ .at = len, .len = len + 2 },
+    }) |fault| {
         var bad: [body.len]u8 = @splat(0);
         @memcpy(bad[0..len], body[0..len]);
         if (fault.at < len) bad[fault.at] ^= 1;

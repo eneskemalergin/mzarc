@@ -2,9 +2,8 @@
 //! part of mzarc and shares no code with it, so that a mistake there cannot hide here.
 //!
 //! The records, their IDs, and the types and lengths of their arrays have to agree, and every array
-//! has to hold the same bits. With `--lossy` two arrays of a spectrum may be off by what the lossy
-//! mode allows: a 64-bit m/z by 0.000001, an intensity by one of 16,384 equal steps in `log1p`
-//! from zero to the largest value of its array.
+//! has to hold the same bits. With `--lossy` the peaks of a spectrum may be off by what the lossy mode
+//! allows: a 64-bit m/z by 0.000001, an intensity by 1 / 4096 of its value.
 //!
 //! The exit status is 0 when the files agree, 1 when they do not or cannot be read, and 2 for wrong
 //! arguments.
@@ -16,7 +15,7 @@ const Record = mzml.model.Record;
 
 const MAX_ARRAY_BYTES = 32 << 20;
 const MZ_LIMIT = 0.000001;
-const INTENSITY_STEPS = 16_384;
+const INTENSITY_LIMIT = 1.0 / 4096.0;
 
 const Side = struct {
     path: []const u8,
@@ -25,11 +24,11 @@ const Side = struct {
     reader: mzml.StreamReader,
     arrays: mzml.DecodedArrays,
 
-    fn open(self: *Side, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+    fn open(self: *Side, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         self.path = path;
         self.input = (try std.Io.Dir.cwd().openFile(io, path, .{})).reader(io, &self.buffer);
-        self.reader = try .init(gpa, &self.input.interface, .{ .limits = .{ .binary_text_bytes = 2 * MAX_ARRAY_BYTES } });
-        self.arrays = .init(gpa, .{ .array_bytes = MAX_ARRAY_BYTES, .record_array_bytes = 2 * MAX_ARRAY_BYTES });
+        self.reader = try .init(allocator, &self.input.interface, .{ .limits = .{ .binary_text_bytes = 2 * MAX_ARRAY_BYTES } });
+        self.arrays = .init(allocator, .{ .array_bytes = MAX_ARRAY_BYTES, .record_array_bytes = 2 * MAX_ARRAY_BYTES });
     }
 
     fn close(self: *Side, io: std.Io) void {
@@ -50,8 +49,7 @@ const Totals = struct {
     arrays: u64 = 0,
     peaks: u64 = 0,
     mz_error: f64 = 0,
-    log1p_error: f64 = 0,
-    log1p_limit: f64 = 0,
+    intensity_error: f64 = 0,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -62,9 +60,9 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     var sides: [2]Side = undefined;
-    try sides[0].open(init.io, init.gpa, args[1]);
+    try sides[0].open(init.gpa, init.io, args[1]);
     defer sides[0].close(init.io);
-    try sides[1].open(init.io, init.gpa, args[2]);
+    try sides[1].open(init.gpa, init.io, args[2]);
     defer sides[1].close(init.io);
 
     var buffer: [1024]u8 = undefined;
@@ -137,19 +135,11 @@ fn mzWithin(totals: *Totals, values: []const f64, others: []const f64) bool {
 }
 
 fn intensitiesWithin(totals: *Totals, values: anytype, others: @TypeOf(values)) bool {
-    var largest: f64 = 0;
-    for (values) |value| largest = @max(largest, value);
-    const rounding = 0x1p-22;
-    const limit = std.math.log1p(largest) / INTENSITY_STEPS + rounding;
     for (values, others) |before, after| {
-        if (before == after) continue;
-        if (!(before > 0 and after >= 0)) return false;
-        const off = @abs(std.math.log1p(@as(f64, before)) - std.math.log1p(@as(f64, after)));
-        if (!(off <= limit)) return false;
-        if (off > totals.log1p_error) {
-            totals.log1p_error = off;
-            totals.log1p_limit = limit;
-        }
+        if (before == after or (std.math.isNan(before) and std.math.isNan(after))) continue;
+        const off = @abs((@as(f64, after) - before) / before);
+        if (!(off <= INTENSITY_LIMIT)) return false;
+        totals.intensity_error = @max(totals.intensity_error, off);
     }
     return true;
 }
@@ -169,11 +159,15 @@ test "[failure] - [limits]: finds an m/z just past its limit" {
 test "[failure] - [limits]: finds an intensity just past its limit, and a zero or a sign that changed" {
     var totals: Totals = .{};
     const values = [_]f64{ 10, 0, 1e6 };
-    const step = std.math.log1p(values[2]) / INTENSITY_STEPS;
-    const moved = [_]f64{ std.math.expm1(std.math.log1p(values[0]) - 0.999 * step), std.math.expm1(std.math.log1p(values[0]) - 1.001 * step) };
-    try std.testing.expect(intensitiesWithin(&totals, &values, &.{ moved[0], 0, 1e6 }));
-    try std.testing.expectApproxEqAbs(0.999 * step, totals.log1p_error, 1e-12);
-    for ([_][3]f64{ .{ moved[1], 0, 1e6 }, .{ 10, 1e-9, 1e6 }, .{ 10, 0, std.math.nan(f64) }, .{ -10, 0, 1e6 } }) |wrong| {
+    try std.testing.expect(intensitiesWithin(&totals, &values, &.{ 10 - 0.999 * 10 * INTENSITY_LIMIT, 0, 1e6 }));
+    try std.testing.expectApproxEqAbs(0.999 * INTENSITY_LIMIT, totals.intensity_error, 1e-12);
+    for ([_][3]f64{
+        .{ 10 - 1.001 * 10 * INTENSITY_LIMIT, 0, 1e6 },
+        .{ 10, 1e-9, 1e6 },
+        .{ 10, 0, std.math.nan(f64) },
+        .{ -10, 0, 1e6 },
+        .{ 0, 0, 1e6 },
+    }) |wrong| {
         try std.testing.expect(!intensitiesWithin(&totals, &values, &wrong));
     }
 }

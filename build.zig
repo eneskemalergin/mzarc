@@ -17,15 +17,19 @@ pub fn build(b: *std.Build) void {
     const target = b.resolveTargetQuery(query);
 
     const zmz = b.dependency("zmz", .{ .target = target, .optimize = optimize }).module("zmz");
-    const zipir = b.dependency("zipir", .{ .target = target, .optimize = optimize, .@"kernel-backend" = @as([]const u8, "dispatch") }).module("zipir");
-    const source_document = b.createModule(.{
-        .root_source_file = b.path("src/source_document.zig"),
+    const zipir = b.dependency("zipir", .{
+        .target = target,
+        .optimize = optimize,
+        .@"kernel-backend" = @as([]const u8, "dispatch"),
+    }).module("zipir");
+    const archive = b.createModule(.{
+        .root_source_file = b.path("src/archive.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
         .imports = &.{ .{ .name = "zmz", .module = zmz }, .{ .name = "zipir", .module = zipir } },
     });
-    if (target.result.cpu.arch == .x86_64) source_document.addObject(ransLoops(b, target, optimize));
+    if (target.result.cpu.arch == .x86_64) archive.addObject(ransLoops(b, target, optimize));
 
     // --- The command ---
 
@@ -38,7 +42,7 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
             .strip = release,
             .omit_frame_pointer = false,
-            .imports = &.{.{ .name = "source_document", .module = source_document }},
+            .imports = &.{.{ .name = "archive", .module = archive }},
         }),
     });
     b.installArtifact(mzarc);
@@ -61,12 +65,17 @@ pub fn build(b: *std.Build) void {
     // --- Tests ---
 
     const test_step = b.step("test", "Run the tests");
-    const quantize = b.createModule(.{ .root_source_file = b.path("src/quantize.zig") });
     const suites = [_]std.Build.Module.CreateOptions{
-        .{ .root_source_file = b.path("test/test_quantize.zig"), .imports = &.{.{ .name = "quantize", .module = quantize }} },
-        .{ .root_source_file = b.path("test/test_source_document.zig"), .imports = &.{.{ .name = "source_document", .module = source_document }} },
+        .{
+            .root_source_file = b.path("tests/test_archive.zig"),
+            .imports = &.{.{ .name = "archive", .module = archive }},
+        },
+        .{
+            .root_source_file = b.path("tests/test_lossy.zig"),
+            .imports = &.{ .{ .name = "archive", .module = archive }, .{ .name = "zmz", .module = zmz } },
+        },
     };
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "src", .root_module = source_document })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "src", .root_module = archive })).step);
     for (suites) |suite| {
         var options = suite;
         options.target = target;
@@ -75,10 +84,10 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(options) })).step);
     }
 
-    const smoke = b.addSystemCommand(&.{ "bash", "tools/smoke_test.sh", "--mzarc", b.getInstallPath(.bin, "mzarc") });
+    const smoke = b.addSystemCommand(&.{ "bash", "tools/smoke_test.sh", b.getInstallPath(.bin, "mzarc") });
     smoke.step.dependOn(b.getInstallStep());
     smoke.step.dependOn(test_step);
-    smoke.step.dependOn(&b.addFmt(.{ .paths = &.{ "build.zig", "src", "test" }, .check = true }).step);
+    smoke.step.dependOn(&b.addFmt(.{ .paths = &.{ "build.zig", "src", "tests" }, .check = true }).step);
     b.step("ci", "Run the tests and the checks of the installed command").dependOn(&smoke.step);
 }
 

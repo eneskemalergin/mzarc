@@ -1,1 +1,1 @@
-test/fixtures/*.mzML -text
+tests/data/* -text
