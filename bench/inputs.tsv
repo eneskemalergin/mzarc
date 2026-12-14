@@ -1,4 +1,20 @@
-label	file	dataset	shape
-15HCD	15HCD_1.mzML	PXD075509	negative mode (reference)
-KOR2491	KOR2491.mzML	-	profile spectra
-crosslink	20080_L8B1_crosslink_1.mzML	PXD070424	large profile spectra
+label	bytes	samples	dataset	file	arrays	about
+15HCD	79221306	15	PXD075509	15HCD_1.mzML	zlib	Orbitrap Lumos negative mode
+KOR2491	78274207	15	-	-	zlib	Waters profile mode
+crosslink	394069813	9	PXD070424	20080_L8B1_crosslink_1.mzML	zlib	Orbitrap XL profile MS1
+qtrap-mrm	3145769	0	PXD066465	Drug_substance_3_scheduled_MRM.mzML	plain	QTRAP 6500 MRM chromatograms
+agilent-gc	12340650	0	-	-	zlib	Agilent GC-MS
+fusion-prm	15376095	0	PXD006618	1fmol_HSP90_SILpepmix_PRM.mzML	zlib	Orbitrap Fusion PRM
+orbitrap-tmt	21093187	0	-	-	plain	Orbitrap TMT MS2 spectra
+iontrap-ms2	35865544	0	-	-	plain	Ion trap MS2 spectra
+tripletof	40281608	0	-	-	zlib	TripleTOF 5600 DDA
+shimadzu-gc	45529897	0	-	-	plain	Shimadzu GC-MS
+waters-uv	89830204	0	-	-	zlib	Waters DDA with UV spectra
+ms1-only	110249094	0	-	-	zlib	LC-MS with MS1 only
+waters-ms1-ms2	160611580	0	-	-	zlib	Waters MS1 and MS2
+velos	204780051	0	-	-	zlib	Orbitrap Velos profile MS1
+timstof-ms2	255651670	0	-	-	zlib	timsTOF MS2 spectra
+lumos-dda	321764986	0	PXD005209	JC_BIOID_Neg_01.mzML	zlib	Orbitrap Lumos DDA
+zenotof	392544523	0	-	-	zlib	ZenoTOF 7600 MS2 spectra
+timstof-ms1	410581143	0	-	-	zlib	timsTOF MS1 spectra
+exploris-dia	606303956	0	PXD060810	20231123_DIA_ASD_ADHD_sample_B01_12.mzML	zlib	Orbitrap Exploris 480 DIA

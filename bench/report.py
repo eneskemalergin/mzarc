@@ -1,353 +1,279 @@
-"""The report and figures for one benchmark run directory.
+"""Makes the benchmark pages and their figures from the measured rows.
 
-    bench/venv/bin/python -I bench/report.py RUN_DIR [--sanity]
+    bench/venv/bin/python -I bench/report.py            bench/README.md, bench/figures, and the part of README.md on it
+    bench/venv/bin/python -I bench/report.py --check    fails when these are not what the rows and words give
+    bench/venv/bin/python -I bench/report.py RUN_DIR    RUN_DIR/report.md, on the one file of that run
 
-RUN_DIR holds what bench/run.sh wrote: context.tsv and rows.tsv, one row for each method. This writes
-RUN_DIR/report.md and, unless --sanity, the figure pairs under RUN_DIR/figures/. Every number in the
-report comes from those rows; the tables round them, the TSV file keeps full precision.
+The words of the pages are in bench/text, with a $name where a number goes. The numbers are worked out here
+from rows.tsv and files.tsv, as bench/run.sh wrote them.
 """
 
+import re
+import string
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import figures as fx  # noqa: E402
+import figures  # noqa: E402
+from rows import BENCH, GENERAL, MAIN, MIB, TOOLS, break_even, gain, load, lossy_until  # noqa: E402
 
-RESTORES = {"exact": "same bytes", "values": "same values", "lossy": "within bounds"}
-SPREAD_LIMIT = 5.0  # an IQR above this share of the median marks a timing to repeat
+EXACT, LOSSY, OTHER = "mzarc exact", "mzarc lossy", "MScompress"
+RESTORES = {"exact": "same bytes", "values": "same values", "lossy": "rounded peaks"}
 CLOSE = 1.2  # the same program can differ by this much from one day to another
-DAYS = f"speeds within {100 * (CLOSE - 1):.0f}% of each other count as equal"
+SPREAD = 5  # a quartile range above this many percent of the median is named
+TOO_SMALL = 1 << 20  # the times on a smaller file are those of starting a program
+START, END = "<!-- The benchmark, written by bench/report.py -->\n", "<!-- End of the benchmark -->"
+FIGURES = {
+    "overview": "Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, "
+                "and MScompress, on three files",
+    "files": "Archive size on every file for mzarc's two modes, the smallest of zstd, gzip, and xz, and MScompress, with the share by "
+             "which mzarc's exact archive is smaller than the smallest of the three",
+    "parts": "Stacked bars of text and numbers against arrays, for four mzML files and their exact and lossy archives",
+    "network": "Curves of the time to compress, send, and restore a file against sending it as it is, by the speed of the connection, "
+               "for six tools on three files",
+    "threads": "Speed and memory of zstd, pigz, xz, and MScompress on one thread and on four, with mzarc's one thread beside them, on "
+               "three files",
+}
 
 
-def pct(value):
-    return f"{value:.2f}%"
+# --- Words and tables ---
+
+def count(n):
+    return "no one two three four five six seven eight nine".split()[n] if n < 10 else f"{n:,}"
 
 
-def num(value, digits=2):
-    return f"{value:,.{digits}f}"
+def all_of(some, total):
+    if some == total:
+        return f"all {count(total)}"
+    return f"{count(some) if total < 10 else some} of the {count(total)}"
 
 
-def batches(rows):
-    """The tools of the rows by day and number of runs: [(day, runs, [version, ...]), ...], newest first."""
-    out = {}
-    for r in rows:
-        versions = out.setdefault((r["measured"], int(r["samples"])), [])
-        if r["version"] not in versions:
-            versions.append(r["version"])
-    return [(day, runs, versions) for (day, runs), versions in sorted(out.items(), reverse=True)]
+def span(values, form):
+    if not values:
+        raise SystemExit("error: a sentence in bench/text has nothing left to say, because no row fits it any more")
+    low, high = form.format(min(values)), form.format(max(values))
+    return low if low == high else f"{low} to {high}"
 
 
-def versus(own, other):
-    if own <= other:
-        return f"{100 * (other - own) / other:.2f}% smaller than"
-    return f"{100 * (own - other) / other:.2f}% larger than"
+def listed(words):
+    words = list(words)
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + ("," if len(words) > 2 else "") + " and " + words[-1]
 
 
-class Report:
-    def __init__(self, directory, sanity):
-        self.dir = Path(directory)
-        self.sanity = sanity
-        self.ctx, self.sections = fx.load_result(self.dir)
-        self.mzml_bytes = int(self.ctx["mzml_bytes"])
-        self.workers = self.ctx["threads"]
-        self.lines = []
-
-    def row(self, kind, method):
-        """The row of `method`, or None when the run could not measure it."""
-        return next((r for r in self.sections[kind] if r["method"] == method), None)
-
-    def out(self, *lines):
-        self.lines.extend(lines)
-
-    # ---- text ---------------------------------------------------------------
-
-    def findings(self):
-        exact = self.row("exact", "mzarc exact")
-        peers = [r for r in self.sections["exact"] if not fx.is_mzarc(r["method"])]
-        single = [r for r in peers if not r["parallel"]]
-        smallest = min(peers, key=lambda r: r["bytes"])
-        fast = max(single, key=lambda r: r["enc_rate"] * r["dec_rate"])
-        self.out(
-            f"- **Whole document, byte exact:** `mzarc exact` writes {num(fx.mib(exact['bytes']))} MiB, "
-            f"{pct(exact['percent'])} of the mzML, {versus(exact['bytes'], smallest['bytes'])} the smallest "
-            f"general-purpose archive, `{smallest['method']}` ({pct(smallest['percent'])}). It encodes at "
-            f"{num(exact['enc_rate'])} MiB/s and decodes at {num(exact['dec_rate'])} MiB/s, `{fast['method']}`, the fastest "
-            f"other on one thread, at {num(fast['enc_rate'])} and {num(fast['dec_rate'])} MiB/s. Its peak RSS is "
-            f"{num(exact['enc_rss'])} and {num(exact['dec_rss'])} MiB.")
-        ms = self.row("values", "MScompress -t1")
-        if ms is None:
-            self.out("- **Same values, other bytes:** `MScompress -t1` is not measured on this input (see Not measured).")
-        else:
-            self.out(
-                f"- **Same values, other bytes:** `MScompress -t1` writes {num(fx.mib(ms['bytes']))} MiB, "
-                f"{pct(ms['percent'])} of the mzML, and restores the values but not the bytes. `mzarc exact` is "
-                f"{versus(exact['bytes'], ms['bytes'])} that, encodes {exact['enc_rate'] / ms['enc_rate']:.1f} times as "
-                f"fast, and decodes {exact['dec_rate'] / ms['dec_rate']:.0f} times as fast.")
-        lossy = self.row("lossy", "mzarc lossy")
-        self.out(
-            f"- **Lossy:** `mzarc lossy` writes {num(fx.mib(lossy['bytes']))} MiB, {pct(lossy['percent'])} of the mzML, "
-            f"{versus(lossy['bytes'], exact['bytes'])} the exact archive. It encodes at {num(lossy['enc_rate'])} MiB/s "
-            f"and decodes at {num(lossy['dec_rate'])} MiB/s, with {num(lossy['enc_rss'])} and {num(lossy['dec_rss'])} MiB "
-            f"peak RSS. {self.errors()}")
-
-    def errors(self):
-        """What the lossy archive changed at most, as the comparison of every array found it."""
-        mz, intensity = float(self.ctx["lossy_mz_error"]), float(self.ctx["lossy_intensity_error"])
-        moved = f"no m/z changed by more than {mz:.7f}".rstrip("0") + " Da" if mz else "no m/z changed"
-        return f"Of all its peaks, {moved}, and no intensity by more than {100 * intensity:.4f}%."
-
-    def main_table(self, rows):
-        self.out(
-            "| Method | Threads | Restores | Size (MiB) | % of mzML | Encode MiB/s | Decode MiB/s | Encode RSS (MiB) | Decode RSS (MiB) |",
-            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for r in rows:
-            self.out(f"| {r['method']} | {r['threads']} | {RESTORES[r['kind']]} | {num(fx.mib(r['bytes']))} | {pct(r['percent'])} | "
-                     f"{num(r['enc_rate'])} | {num(r['dec_rate'])} | {num(r['enc_rss'])} | {num(r['dec_rss'])} |")
-        self.out("")
-
-    def timing_table(self, rows):
-        self.out(
-            "| Method | Encode (ms) | IQR (ms) | Decode (ms) | IQR (ms) |",
-            "| --- | ---: | ---: | ---: | ---: |")
-        for r in rows:
-            self.out(f"| {r['method']} | {num(r['enc_ms'], 1)} | {num(r['enc_iqr'], 1)} | "
-                     f"{num(r['dec_ms'], 1)} | {num(r['dec_iqr'], 1)} |")
-        self.out("")
-
-    def spread(self):
-        rows = self.all_rows()
-        noisy = []
-        for r in rows:
-            for side in ("enc", "dec"):
-                share = 100 * r[f"{side}_iqr"] / r[f"{side}_ms"] if r[f"{side}_ms"] > 0 else 0
-                if share > SPREAD_LIMIT:
-                    noisy.append((share, f"`{r['method']}` {'encode' if side == 'enc' else 'decode'}"))
-        total = 2 * len(rows)
-        if not noisy:
-            return f"- Spread: every one of the {total} timings has an IQR at or below {SPREAD_LIMIT:g}% of its median"
-        worst = ", ".join(f"{label} {share:.1f}%" for share, label in sorted(noisy, reverse=True)[:3])
-        verb, their = ("has", "its") if len(noisy) == 1 else ("have", "their")
-        return (f"- Spread: {len(noisy)} of {total} timings {verb} an IQR above {SPREAD_LIMIT:g}% of {their} median "
-                f"(largest: {worst})")
-
-    def write(self):
-        c = self.ctx
-        name = c["source_name"]
-        self.out("<!-- markdownlint-disable MD013 MD033 MD041 -->", "")
-        if self.sanity:
-            self.out(f"# Harness sanity check: {name}", "",
-                     "This parser-example run checks command wiring and round trips. Its sizes, timings, and memory "
-                     "are not benchmark evidence.", "")
-        else:
-            self.out(f"# {name}", "",
-                     f"{num(fx.mib(self.mzml_bytes))} MiB of mzML holding {int(c['spectra']):,} spectra "
-                     f"and {int(c['peaks']):,} peaks. Every method "
-                     "reads this file and every percentage and speed is relative to its size, so the rows compare "
-                     "directly.", "",
-                     "## Key findings", "")
-            self.findings()
-            self.out("", fx.picture("figures/tradeoff", "Archive size against encode and decode speed for every "
-                                    "method on this file"), "")
-        self.out("## Archives", "",
-                 "The column Restores says what comes back: the same bytes, the same values in other bytes, or "
-                 "values within the limits of the lossy mode. `cmp` checks the first, and `validation/compare.zig` "
-                 "the other two, by comparing every array of the restored file with the original.", "")
-        self.main_table(self.all_rows())
-        self.timing_table(self.all_rows())
-        if self.sections["failed"]:
-            self.out("Not measured, because the method's own output failed its check:", "")
-            for r in self.sections["failed"]:
-                self.out(f"- `{r['method']}`: {r['note']}.")
-            self.out("")
-        if not self.sanity:
-            self.out(fx.picture("figures/memory", "Peak RSS of every method on this file, encode and decode"), "")
-        rows = self.all_rows() + self.sections["failed"]
-        self.out("## Run context", "",
-                 f"- Source: `{c['source']}`")
-        for day, runs, versions in batches(rows):
-            self.out(f"- Measured on {day}, {runs} run{'s' if runs != 1 else ''} of each command after one that is not "
-                     f"timed: {', '.join(f'`{v}`' for v in versions)}")
-        self.out(f"- mzarc: commit `{c['commit']}`, stripped ReleaseFast, single-threaded; Zig `{c['zig']}`, zmz `{c['zmz']}`",
-                 f"- Host: {c['cpu']}; {c['host']}; governor {c['governor']}",
-                 f"- Load average (1, 5, 15 min): {c['load_start']} before mzarc's runs, {c['load_end']} after them",
-                 f"- Parallel rows: {self.workers} workers, marked `[P]`; the Threads column gives encode / decode",
-                 "- Timing: median wall time with its interquartile range (IQR); MiB/s is the mzML size divided by "
-                 "the median",
-                 f"- Peak RSS: median of the process, by `{c['zebrac']}`",
-                 self.spread(), "")
-        self.out("## Validation boundaries", "",
-                 "- `mzarc exact`, gzip, pigz, zstd, and xz reproduce the mzML file byte for byte.",
-                 "- MScompress restores every array with the same values, not necessarily the document's bytes.",
-                 "- `mzarc lossy` restores every peak unchanged or within its limit, and every other byte of the "
-                 "document; the test suite checks the latter.", "")
-        self.out("## Limits", "",
-                 "- One file and one acquisition shape; the benchmark index compares several.",
-                 "- The lossy row trades bounded spectrum error for size; it is no lossless result.",
-                 "- A tool is measured again only when it or the file has changed, so rows of different days stand side "
-                 f"by side. The host is the same, its speed on a day is not: {DAYS}.",
-                 "- The runner does not clear filesystem caches, randomize operation order, isolate CPUs, or control "
-                 "system load and CPU frequency. The load average and spread lines show how quiet the run was.",
-                 "- Wall time and RSS are measurements from one host, not portable guarantees.", "")
-        self.out("## Machine-readable rows", "",
-                 "[rows.tsv](rows.tsv) has every measured number in full precision, and [context.tsv](context.tsv) the "
-                 "run around them." + (" They are sanity output, not benchmark evidence." if self.sanity else ""))
-        text = "\n".join(align_tables(self.lines)) + "\n"
-        (self.dir / "report.md").write_text(text)
-
-    # ---- figures ------------------------------------------------------------
-
-    def all_rows(self):
-        return [r for kind in ("exact", "values", "lossy") for r in self.sections[kind]]
-
-    def tradeoff(self, theme):
-        rows = [r for r in self.all_rows() if not r["parallel"] and r["method"] != "pigz -6 -p1"]
-        fig, axes = fx.frame(theme, 1, 2, 12.5, 5.6, sharey=True)
-        top = max(r["percent"] for r in rows)
-        for ax, side, title in ((axes[0][0], "enc", "Encode"), (axes[0][1], "dec", "Decode")):
-            rates = [r[f"{side}_rate"] for r in rows]
-            for r in rows:
-                fx.mark(ax, r[f"{side}_rate"], r["percent"], r["method"], r["kind"], theme)
-            ax.set_xscale("log")
-            fx.log_axis(ax.xaxis)
-            ax.set_xlim(*fx.log_limits(rates, 1.5))
-            ax.set_ylim(0, top * 1.12)
-            label_points(ax, [(r[f"{side}_rate"], r["percent"], fx.plain_name(r["method"]), fx.is_mzarc(r["method"]))
-                              for r in rows], theme)
-            fx.panel_title(ax, title, theme)
-            fx.axis_label(ax, theme, x="MiB of mzML per second, log scale")
-            ax.yaxis.set_major_formatter(fx.FuncFormatter(lambda v, _: f"{v:g}%"))
-        fx.axis_label(axes[0][0], theme, y="archive size, % of the mzML")
-        c = self.ctx
-        fx.finish(fig, self.dir / "figures" / "tradeoff", theme,
-                  f"Archive size against speed: {c['source_name']}",
-                  f"{num(fx.mib(self.mzml_bytes))} MiB mzML, {int(c['spectra']):,} spectra. Speed is the mzML size over the "
-                  "median wall time, so every method shares one scale. Lower right is better. Single-threaded runs; the "
-                  "tables add the parallel ones.",
-                  handles=fx.legend_handles(theme, ["exact", "values", "lossy"], parallel=False))
-
-    def memory(self, theme):
-        t = fx.THEMES[theme]
-        rows = self.all_rows()
-        fig, axes = fx.frame(theme, 1, 2, 12.5, 0.36 * len(rows) + 1.6, grid="x", sharey=True)
-        ys = list(range(len(rows)))[::-1]
-        for ax, side, title in ((axes[0][0], "enc", "Encode"), (axes[0][1], "dec", "Decode")):
-            values = [r[f"{side}_rss"] for r in rows]
-            lo, hi = fx.log_limits(values, 1.8)
-            for y, r in zip(ys, rows):
-                v = r[f"{side}_rss"]
-                ax.hlines(y, lo, v, color=t["grid"], linewidth=1.0, zorder=1)
-                fx.mark(ax, v, y, r["method"], r["kind"], theme, size=7.5)
-                ax.annotate(f"{v:.3g}", (v, y), xytext=(7, 0), textcoords="offset points", va="center",
-                            fontsize=7.8, color=t["ink"])
-            ax.set_xscale("log")
-            fx.log_axis(ax.xaxis)
-            ax.set_xlim(lo, hi * 1.6)
-            ax.set_ylim(-0.7, len(rows) - 0.3)
-            fx.panel_title(ax, title, theme)
-            fx.axis_label(ax, theme, x="peak RSS (MiB), log scale")
-            ax.tick_params(axis="y", length=0)
-        axes[0][0].set_yticks(ys)
-        axes[0][0].set_yticklabels([r["method"] for r in rows], fontsize=8.5, color=t["ink"])
-        fx.finish(fig, self.dir / "figures" / "memory", theme,
-                  f"Peak memory: {self.ctx['source_name']}",
-                  "Median peak resident set size of each process.",
-                  handles=fx.legend_handles(theme, ["exact", "values", "lossy"]))
-
-    def draw(self):
-        (self.dir / "figures").mkdir(exist_ok=True)
-        for theme in fx.THEMES:
-            self.tradeoff(theme)
-            self.memory(theme)
+def bits(speed):
+    """A speed in bytes per second, in the units of networks."""
+    megabits = speed * 8 / 1e6
+    return f"{megabits / 1000:.1f} Gbit/s" if megabits >= 1000 else f"{megabits:.0f} Mbit/s"
 
 
-def label_points(ax, points, theme):
-    """Direct labels beside each mark: the first of several nearby spots that overlaps no other label,
-    no mark, and stays inside the axes; mzarc's labels are placed first."""
-    t = fx.THEMES[theme]
-    fig = ax.figure
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    to_px = ax.transData.transform
-    frame = ax.get_window_extent(renderer)
-    marks = [to_px((x, y)) for x, y, _, _ in points]
-    radius = 9 * fig.dpi / 72
-    taken = []
-    spots = [(8, 0, "left", "center"), (-8, 0, "right", "center"), (0, 9, "center", "bottom"),
-             (0, -9, "center", "top")]
-    for step in (12, 24, 36, 48):
-        spots += [(8, step, "left", "center"), (8, -step, "left", "center"),
-                  (-8, step, "right", "center"), (-8, -step, "right", "center")]
+def table(head, rows, words=1):
+    """A Markdown table whose columns line up in the source. The first `words` of them hold words, the others numbers."""
+    rows = [[str(c) for c in r] for r in rows]
+    wide = [max(3 + (i >= words), *(len(r[i]) for r in [head, *rows])) for i in range(len(head))]
 
-    def clashes(box, own):
-        outside = box.x0 < frame.x0 or box.x1 > frame.x1 or box.y0 < frame.y0 or box.y1 > frame.y1
-        return (10 * outside + sum(box.overlaps(other) for other in taken)
-                + sum(i != own and box.x0 - radius < mx < box.x1 + radius and box.y0 - radius < my < box.y1 + radius
-                      for i, (mx, my) in enumerate(marks)))
+    def line(cells):
+        return "| " + " | ".join(c.ljust(w) if i < words else c.rjust(w) for i, (c, w) in enumerate(zip(cells, wide))) + " |"
 
-    order = sorted(range(len(points)), key=lambda i: not points[i][3])
-    for i in order:
-        x, y, text, own = points[i]
-        best = None
-        for spot in spots:
-            note = place(ax, x, y, text, own, spot, t)
-            box = note.get_window_extent(renderer).expanded(1.04, 1.15)
-            note.remove()
-            score = clashes(box, i)
-            if best is None or score < best[0]:
-                best = (score, spot, box)
-            if score == 0:
-                break
-        place(ax, x, y, text, own, best[1], t)
-        taken.append(best[2])
+    rule = ["-" * w if i < words else "-" * (w - 1) + ":" for i, w in enumerate(wide)]
+    return "\n".join([line(head), line(rule), *map(line, rows)])
 
 
-def place(ax, x, y, text, own, spot, t):
-    dx, dy, ha, va = spot
-    return ax.annotate(text, (x, y), xytext=(dx, dy), textcoords="offset points", ha=ha, va=va, fontsize=7.8,
-                       color=t["ink"], fontweight="bold" if own else "normal", zorder=6,
-                       arrowprops=dict(arrowstyle="-", color=t["muted"], linewidth=0.5, shrinkA=0, shrinkB=5)
-                       if abs(dy) > 9 else None)
+def picture(name, prefix):
+    stem = f"{prefix}figures/{figures.FILES[name]}"
+    return "\n".join([
+        '<p align="center">', "  <picture>",
+        f'    <source media="(prefers-color-scheme: dark)" srcset="{stem}-dark.png">',
+        f'    <source media="(prefers-color-scheme: light)" srcset="{stem}-light.png">',
+        f'    <img src="{stem}-light.png" alt="{FIGURES[name]}" width="100%">',
+        "  </picture>", "</p>"])
 
 
-def align_tables(lines):
-    """Pads every Markdown table so its columns line up in the source."""
-    out, table = [], []
+def fill(name, values):
+    """The words of bench/text/NAME.md with the numbers in them. A line that is only a name goes when that has nothing to say."""
+    lines = (BENCH / "text" / f"{name}.md").read_text().rstrip("\n").split("\n")
+    kept = [line for line in lines if not re.fullmatch(r"\$\w+", line) or values[line[1:]]]
+    return string.Template("\n".join(kept)).substitute(values)
 
-    def flush():
-        if not table:
-            return
-        cells = [[c.strip() for c in row.strip().strip("|").split("|")] for row in table]
-        width = [max(len(r[i]) for r in cells if i < len(r)) for i in range(len(cells[0]))]
-        right = [cells[1][i].endswith(":") for i in range(len(width))]
-        for i, w in enumerate(width):
-            width[i] = max(w, 3 + right[i])
-        for n, r in enumerate(cells):
-            if n == 1:
-                parts = [("-" * (w - 1) + ":") if right[i] else "-" * w for i, w in enumerate(width)]
-            else:
-                parts = [c.rjust(width[i]) if right[i] else c.ljust(width[i]) for i, c in enumerate(r)]
-            out.append("| " + " | ".join(parts) + " |")
-        table.clear()
 
-    for line in lines:
-        if line.startswith("|"):
-            table.append(line)
-        else:
-            flush()
-            out.append(line)
-    flush()
+# --- What the rows say ---
+
+def ratios(files, name, other, key):
+    return [f["tools"][name][key] / f["tools"][other][key] for f in files if name in f["tools"] and other in f["tools"]]
+
+
+def pace(timed):
+    """How long mzarc takes beside `zstd -3`, by the middle of its times for compressing and restoring."""
+    times = sorted(ratios(timed, EXACT, "zstd -3", "encode_ms") + ratios(timed, EXACT, "zstd -3", "decode_ms"))
+    middle = times[len(times) // 2]
+    return "about as long as `zstd -3`" if 1 / 1.5 < middle < 1.5 else f"{middle:.1f} times as long as `zstd -3`"
+
+
+def every_number(file):
+    """The tables of one timed file with every method, and how its run went."""
+    rows = list(file["methods"].values())
+    results = table(
+        ["Method", "Threads", "Restores", "Size (MiB)", "% of mzML", "Compress (MiB/s)", "Restore (MiB/s)", "Memory, compress",
+         "Memory, restore"],
+        [[r["method"], r["threads"], RESTORES[r["kind"]], f"{r['bytes'] / MIB:,.2f}", f"{r['percent']:.2f}%", f"{r['encode_rate']:,.1f}",
+          f"{r['decode_rate']:,.1f}", f"{r['encode_memory']:,.2f}", f"{r['decode_memory']:,.2f}"] for r in rows], words=3)
+    times = table(
+        ["Method", "Compress (ms)", "IQR (ms)", "Restore (ms)", "IQR (ms)", "Runs", "Measured"],
+        [[r["method"], f"{r['encode_ms']:,.1f}", f"{r['encode_iqr']:,.1f}", f"{r['decode_ms']:,.1f}", f"{r['decode_iqr']:,.1f}",
+          r["samples"], r["measured"]] for r in rows])
+    notes = ["- Memory is in MiB. IQR is the quartile range of the runs. Threads are those of compressing and of restoring; `[P]` marks "
+             "the methods with four."]
+    notes += [f"- `{r['method']}` is not measured: {r['note']}." for r in file["failed"]]
+    spreads = sorted(((100 * r[f"{side}_iqr"] / r[f"{side}_ms"], f"`{r['method']}` {word}") for r in rows
+                      for side, word in (("encode", "compressing"), ("decode", "restoring"))), reverse=True)
+    wide = [f"{what} {share:.0f}%" for share, what in spreads if share > SPREAD]
+    if wide:
+        notes.append(f"- {len(wide)} of {len(spreads)} timings have a quartile range above {SPREAD}% of their median. The widest: "
+                     f"{', '.join(wide[:3])}.")
+    notes.append(f"- The load averages of the machine (1, 5, 15 minutes) were {file['load_start']} before mzarc's runs and "
+                 f"{file['load_end']} after them.")
+    return "\n\n".join([results, times, "\n".join(notes)])
+
+
+def sizes(files):
+    return table(["File", "Instrument and method", "Dataset", "mzML (MiB)", "Spectra", *MAIN], [
+        [f["label"], f["about"], f["dataset"], f"{f['size'] / MIB:,.1f}", f"{int(f['spectra']):,}",
+         *(f"{f['tools'][n]['percent']:.2f}%" if n in f["tools"] else "fails" for n in MAIN)] for f in files], words=3)
+
+
+def not_best(files, timed):
+    """Where another tool does better than mzarc's exact mode."""
+    out = []
+    for name in MAIN[2:]:
+        less = [f for f in files if name in f["tools"] and f["tools"][name]["bytes"] < f["tools"][EXACT]["bytes"]]
+        if less:
+            by = [100 * (1 - r) for r in ratios(less, name, EXACT, "bytes")]
+            out.append(f"- **Size:** `{name}` is smaller on {all_of(len(less), len(files))} files, by {span(by, '{:.1f}%')}: "
+                       f"{listed(f['about'] for f in less)}.")
+    for where, words in (("tools", ""), ("four", " with four threads")):
+        for name, _, _ in TOOLS[2:]:
+            for key, verb in (("encode_rate", "compresses"), ("decode_rate", "restores")):
+                faster = [f[where][name][key] / f["tools"][EXACT][key] for f in timed if name in f[where]]
+                faster = [r for r in faster if r > CLOSE]
+                if faster:
+                    out.append(f"- **Speed:** `{name}`{words} {verb} {span(faster, '{:.1f}')} times as fast on "
+                               f"{all_of(len(faster), len(timed))} timed files.")
+    for name in MAIN[2:]:
+        pairs = [(f["tools"][name]["memory"], f["tools"][EXACT]["memory"]) for f in timed if name in f["tools"]]
+        pairs = [p for p in pairs if p[0] < p[1] - 0.5]
+        if pairs:
+            out.append(f"- **Memory:** `{name}` needs {span([p[0] for p in pairs], '{:.1f}')} MiB on {all_of(len(pairs), len(timed))} "
+                       f"timed files, mzarc {span([p[1] for p in pairs], '{:.1f}')} MiB.")
+    return "\n".join(out or ["- Nowhere on these files."])
+
+
+def versions(files):
+    """Each version with the days it was measured on, newest first."""
+    days, groups = {}, {}
+    for r in (r for f in files for r in [*f["methods"].values(), *f["failed"]]):
+        days.setdefault(r["version"], set()).add(r["measured"])
+    for version, seen in days.items():
+        groups.setdefault(tuple(sorted(seen)), []).append(f"`{version}`")
+    return "\n".join(f"- {listed(names)}: {listed(seen)}" for seen, names in sorted(groups.items(), reverse=True))
+
+
+def values(files, prefix):
+    """Every number of the words in bench/text, by its name there."""
+    timed = [f for f in files if f["timed"]]
+    ahead = [f for f in files if gain(f) > 0]
+    others = [1 - r for r in ratios(files, OTHER, EXACT, "bytes") if r < 1]
+    unchecked = [f for f in files if any(r["encode_memory"] is None for r in f["methods"].values())]
+    peaks = [f for f in files if int(f["peaks"])]
+    first, zstd = timed[0], [(f["four"]["zstd -3"], f["tools"]["zstd -3"], f["tools"][EXACT]) for f in timed]
+
+    def most(name):
+        return max(f["tools"][name]["memory"] for f in files if name in f["tools"])
+
+    def text(f, kind, whole):
+        return 100 * (whole - int(f[f"{kind}_array_bytes"])) / f["size"]
+
+    out = {f"figure_{name}": picture(name, prefix) for name in FIGURES}
+    out |= {k: first[k] for k in ("commit", "zig", "zmz", "cpu", "host", "governor", "zebrac")}
+    out |= {
+        "files": count(len(files)),
+        "timed": count(len(timed)),
+        "close": f"{100 * (CLOSE - 1):.0f}%",
+        "ahead": all_of(len(ahead), len(files)),
+        "gain_zlib": span([gain(f) for f in ahead if f["arrays"] == "zlib"], "{:.1f}%"),
+        "gain_plain": span([gain(f) for f in ahead if f["arrays"] == "plain"], "{:.1f}%"),
+        "pace": pace(timed),
+        "memory": f"{most(EXACT):.1f}",
+        "largest": f"{max(f['size'] for f in files) / MIB:,.0f}",
+        "xz_compress": span(ratios(timed, "xz -6", EXACT, "encode_ms"), "{:.0f}"),
+        "lossy_size": span([f["tools"][LOSSY]["percent"] for f in peaks], "{:.0f}%"),
+        "lossy_compress": span(ratios(timed, LOSSY, EXACT, "encode_ms"), "{:.1f}"),
+        "lossy_restore": span(ratios(timed, LOSSY, EXACT, "decode_ms"), "{:.1f}"),
+        "other_ahead": all_of(len(others), len(files)),
+        "other_gain": span([100 * r for r in others], "{:.1f}%"),
+        "other_restore": span(ratios(timed, OTHER, EXACT, "decode_ms"), "{:.0f}"),
+        "other_memory": f"{most(OTHER):,.0f}",
+        "every_number": "\n\n".join(f"<details>\n<summary>Every number on {f['label']}, with four threads too</summary>\n\n"
+                                    f"{every_number(f)}\n\n</details>" for f in timed),
+        "sizes": sizes(files),
+        "failures": "\n".join(f"- `{r['method']}` fails on {f['label']}: {r['note']}." for f in files for r in f["failed"]),
+        "public": ", ".join(f"`{f['file']}` ({f['dataset']})" for f in files if f["dataset"] != "-"),
+        "text_before": listed(f"{text(f, 'mzml', f['size']):.0f}% of {f['label']}" for f in timed),
+        "text_after": listed(f"{text(f, 'exact', f['tools'][EXACT]['bytes']):.1f}%" for f in timed),
+        "break_even": table(["Tool", *(f["label"] for f in timed)],
+                            [[n, *(bits(break_even(f, n)) if n in f["tools"] else "fails" for f in timed)] for n in MAIN]),
+        "lossy_until": f"{span([lossy_until(f) * 8 / 1e6 for f in timed], '{:.0f}')} Mbit/s",
+        "four_faster": span([four["encode_rate"] / own["encode_rate"] for four, _, own in zstd], "{:.1f}"),
+        "four_memory": span([four["memory"] for four, _, _ in zstd], "{:.0f}"),
+        "one_memory": span([one["memory"] for _, one, _ in zstd], "{:.1f}"),
+        "mz_change": f"{max(float(f['lossy_mz_error']) for f in files):.6f}",
+        "intensity_change": f"{100 * max(float(f['lossy_intensity_error']) for f in files):.4f}%",
+        "not_best": not_best(files, timed),
+        "runs": span([int(r["samples"]) for f in timed for r in f["methods"].values()], "{}"),
+        "unchecked": f"- One exception to right first: the archives of {listed(f'`{n}`' for n in GENERAL)} on the {count(len(unchecked))} "
+                     "files that are not timed were not restored." if unchecked else "",
+        "versions": versions(files),
+    }
+    out["findings"] = fill("findings", out)
     return out
 
 
+# --- The pages ---
+
+def report(directory):
+    """The report on one file, for a run of bench/run.sh with a file of one's own."""
+    file = load(directory)[0]
+    out = [f"# {file['label']}", f"{file['size'] / MIB:,.2f} MiB of mzML with {int(file['spectra']):,} spectra and "
+                                 f"{int(file['peaks']):,} peaks."]
+    if file["size"] < TOO_SMALL:
+        out.append("This file is too small for its sizes and times to say anything about mzarc.")
+    else:
+        for theme in figures.THEMES:
+            (directory / f"overview-{theme}.png").write_bytes(figures.overview([file], theme))
+        out.append("![Size, speed, and memory of every tool](overview-light.png)")
+    changes = float(file["lossy_mz_error"]), 100 * float(file["lossy_intensity_error"])
+    out += [every_number(file), f"The lossy mode changed {f'no m/z by more than {changes[0]:.6f} Da' if changes[0] else 'no m/z'}, and "
+                                f"{f'no intensity by more than {changes[1]:.4f}%' if changes[1] else 'no intensity'}.", versions([file])]
+    (directory / "report.md").write_text("\n\n".join(out) + "\n")
+    print(f"report: {directory / 'report.md'}")
+
+
 def main(argv):
-    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[1] != "--sanity"):
-        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
-        return 2
-    report = Report(argv[0], sanity=len(argv) == 2)
-    if not report.sanity:
-        report.draw()
-    report.write()
-    return 0
+    if argv and argv != ["--check"]:
+        return report(Path(argv[0]))
+    files = load(BENCH / "results")
+    readme = BENCH.parent / "README.md"
+    before, _, rest = readme.read_text().partition(START)
+    _, end, after = rest.partition(END)
+    if not end:
+        raise SystemExit("error: README.md has no part for the benchmark")
+    part = f"{START}\n{fill('readme', values(files, 'bench/'))}\n\n{END}"
+    made = {BENCH / "README.md": (fill("page", values(files, "")) + "\n").encode(), readme: (before + part + after).encode()}
+    made |= {BENCH / "figures" / name: png for name, png in figures.draw_all(files).items()}
+    stale = [path for path, content in made.items() if not path.exists() or path.read_bytes() != content]
+    if argv:
+        return "\n".join(f"error: {path} is not what the rows and words give; run bench/report.py" for path in stale) or None
+    (BENCH / "figures").mkdir(exist_ok=True)
+    for path in stale:
+        path.write_bytes(made[path])
 
 
 if __name__ == "__main__":
