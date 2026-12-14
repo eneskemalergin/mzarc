@@ -3,10 +3,10 @@
 #
 #   bench/run.sh [--peers]                           every file of bench/inputs.tsv
 #   bench/run.sh [--peers] [--samples N] FILE.mzML   one file of your own
-#   bench/run.sh --check                             the harness itself, and whether the pages fit the rows
+#   bench/run.sh --check                             the harness itself, and whether the page fits the rows
 #
 # The first form checks every method on every file, and times those that inputs.tsv gives a number of
-# runs. When all of them are done, their rows go to bench/results, and bench/report.py draws the pages
+# runs. When all of them are done, their rows go to bench/results, and bench/report.py makes the page
 # from them. The second form writes the rows and a report on one file, with 5 timed runs or --samples of
 # them, to --output DIR or a new directory below tmp/bench/runs.
 #
@@ -103,7 +103,7 @@ FAKE
     holds failing '`MScompress -t1` is not measured: its restored file does not parse' '`MScompress -t4 [P]` is not measured: its restored file differs: '
     echo 'PASS a run with a tool that fails'
     "$python" -I "$root/bench/report.py" --check
-    echo 'PASS the pages fit the rows'
+    echo 'PASS the page fits the rows'
     exit
 fi
 

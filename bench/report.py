@@ -1,10 +1,10 @@
-"""Makes the benchmark pages and their figures from the measured rows.
+"""Makes the benchmark page and its figures from the measured rows.
 
-    bench/venv/bin/python -I bench/report.py            bench/README.md, bench/figures, and the part of README.md on it
+    bench/venv/bin/python -I bench/report.py            bench/README.md and bench/figures
     bench/venv/bin/python -I bench/report.py --check    fails when these are not what the rows and words give
     bench/venv/bin/python -I bench/report.py RUN_DIR    RUN_DIR/report.md, on the one file of that run
 
-The words of the pages are in bench/text, with a $name where a number goes. The numbers are worked out here
+The words of the page are in bench/page.md, with a $name where a number goes. The numbers are worked out here
 from rows.tsv and files.tsv, as bench/run.sh wrote them.
 """
 
@@ -22,7 +22,6 @@ RESTORES = {"exact": "same bytes", "values": "same values", "lossy": "rounded pe
 CLOSE = 1.2  # the same program can differ by this much from one day to another
 SPREAD = 5  # a quartile range above this many percent of the median is named
 TOO_SMALL = 1 << 20  # the times on a smaller file are those of starting a program
-START, END = "<!-- The benchmark, written by bench/report.py -->\n", "<!-- End of the benchmark -->"
 FIGURES = {
     "overview": "Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, "
                 "and MScompress, on three files",
@@ -50,7 +49,7 @@ def all_of(some, total):
 
 def span(values, form):
     if not values:
-        raise SystemExit("error: a sentence in bench/text has nothing left to say, because no row fits it any more")
+        raise SystemExit("error: a sentence in bench/page.md has nothing left to say, because no row fits it any more")
     low, high = form.format(min(values)), form.format(max(values))
     return low if low == high else f"{low} to {high}"
 
@@ -78,8 +77,8 @@ def table(head, rows, words=1):
     return "\n".join([line(head), line(rule), *map(line, rows)])
 
 
-def picture(name, prefix):
-    stem = f"{prefix}figures/{figures.FILES[name]}"
+def picture(name):
+    stem = f"figures/{figures.FILES[name]}"
     return "\n".join([
         '<p align="center">', "  <picture>",
         f'    <source media="(prefers-color-scheme: dark)" srcset="{stem}-dark.png">',
@@ -88,9 +87,9 @@ def picture(name, prefix):
         "  </picture>", "</p>"])
 
 
-def fill(name, values):
-    """The words of bench/text/NAME.md with the numbers in them. A line that is only a name goes when that has nothing to say."""
-    lines = (BENCH / "text" / f"{name}.md").read_text().rstrip("\n").split("\n")
+def page(values):
+    """The words of bench/page.md with the numbers in them. A line that is only a name goes when that has nothing to say."""
+    lines = (BENCH / "page.md").read_text().split("\n")
     kept = [line for line in lines if not re.fullmatch(r"\$\w+", line) or values[line[1:]]]
     return string.Template("\n".join(kept)).substitute(values)
 
@@ -176,8 +175,8 @@ def versions(files):
     return "\n".join(f"- {listed(names)}: {listed(seen)}" for seen, names in sorted(groups.items(), reverse=True))
 
 
-def values(files, prefix):
-    """Every number of the words in bench/text, by its name there."""
+def values(files):
+    """Every number of the words in bench/page.md, by its name there."""
     timed = [f for f in files if f["timed"]]
     ahead = [f for f in files if gain(f) > 0]
     others = [1 - r for r in ratios(files, OTHER, EXACT, "bytes") if r < 1]
@@ -191,9 +190,9 @@ def values(files, prefix):
     def text(f, kind, whole):
         return 100 * (whole - int(f[f"{kind}_array_bytes"])) / f["size"]
 
-    out = {f"figure_{name}": picture(name, prefix) for name in FIGURES}
+    out = {f"figure_{name}": picture(name) for name in FIGURES}
     out |= {k: first[k] for k in ("commit", "zig", "zmz", "cpu", "host", "governor", "zebrac")}
-    out |= {
+    return out | {
         "files": count(len(files)),
         "timed": count(len(timed)),
         "close": f"{100 * (CLOSE - 1):.0f}%",
@@ -232,8 +231,6 @@ def values(files, prefix):
                      "files that are not timed were not restored." if unchecked else "",
         "versions": versions(files),
     }
-    out["findings"] = fill("findings", out)
-    return out
 
 
 # --- The pages ---
@@ -260,13 +257,7 @@ def main(argv):
     if argv and argv != ["--check"]:
         return report(Path(argv[0]))
     files = load(BENCH / "results")
-    readme = BENCH.parent / "README.md"
-    before, _, rest = readme.read_text().partition(START)
-    _, end, after = rest.partition(END)
-    if not end:
-        raise SystemExit("error: README.md has no part for the benchmark")
-    part = f"{START}\n{fill('readme', values(files, 'bench/'))}\n\n{END}"
-    made = {BENCH / "README.md": (fill("page", values(files, "")) + "\n").encode(), readme: (before + part + after).encode()}
+    made = {BENCH / "README.md": page(values(files)).encode()}
     made |= {BENCH / "figures" / name: png for name, png in figures.draw_all(files).items()}
     stale = [path for path, content in made.items() if not path.exists() or path.read_bytes() != content]
     if argv:

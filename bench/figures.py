@@ -1,4 +1,4 @@
-"""The figures of the benchmark pages.
+"""The figures of the benchmark page.
 
 Each is drawn twice, on GitHub's light page color and on its dark one, as a PNG at 200 dpi with 256
 colors and no dithering: flat charts need few colors, so edges stay crisp and files small. A page shows

@@ -4,7 +4,10 @@
 
 mzarc beside the tools people use to shrink mzML files: the size of the archives on $files files from different instruments, and speed and memory on $timed of them. Everything is relative to the mzML file.
 
-$findings
+- **Size:** mzarc's exact archive is smaller than those of `zstd -3`, `gzip -6`, and `xz -6` on $ahead files: by $gain_zlib where the arrays of the mzML are in zlib already, as in most files, and by $gain_plain where they are not.
+- **Speed and memory:** it takes $pace, and at most $memory MiB on files of up to $largest MiB. `xz -6` takes $xz_compress times as long to compress.
+- **Lossy mode:** its archives are $lossy_size of the mzML. It takes $lossy_compress times as long to compress as the exact mode, and $lossy_restore times as long to restore.
+- **MScompress** gives back the same values, not the same bytes. Its archives are smaller than mzarc's exact ones on $other_ahead files, by $other_gain. It takes $other_restore times as long to restore, and up to $other_memory MiB of memory.
 
 ## Size, speed, and memory
 
@@ -87,9 +90,9 @@ $unchecked
 ## Run it
 
 ```bash
-bash bench/setup.sh              # the Python environment of the pages
+bash bench/setup.sh              # the Python environment of this page
 bash tools/build_mscompress.sh   # MScompress
-bash bench/run.sh                # every file, and then these pages
+bash bench/run.sh                # every file, and then this page
 bash bench/run.sh FILE.mzML      # one file of your own
 bash bench/run.sh --check        # the harness itself
 ```
@@ -97,7 +100,7 @@ bash bench/run.sh --check        # the harness itself
 - `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds each file of [inputs.tsv](inputs.tsv) by its size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
 - It measures mzarc and uses the rows of the other tools again, which takes a few minutes. `--peers` measures those anew, which takes about an hour.
 - [results/rows.tsv](results/rows.tsv) has every measured number, one row for each method on each file, and [results/files.tsv](results/files.tsv) what is in each file and how its run went.
-- [report.py](report.py) makes this page, the benchmark part of the README, and the figures from them. Their words are in [text/](text), with a name where a number goes.
+- [report.py](report.py) makes this page and its figures from them. The words are in [page.md](page.md), with a name where a number goes.
 - One file of your own gets a report below `tmp/bench/runs/`, and changes nothing here.
 
 ## Versions

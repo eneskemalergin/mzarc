@@ -76,32 +76,17 @@ The release build is a stripped program of 0.7 MB for the baseline CPU of the ho
 
 ## Benchmark
 
-<!-- The benchmark, written by bench/report.py -->
-
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/figures/1-overview-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="bench/figures/1-overview-light.png">
-    <img src="bench/figures/1-overview-light.png" alt="Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, and MScompress, on three files" width="100%">
-  </picture>
+  <a href="bench/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="bench/figures/1-overview-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="bench/figures/1-overview-light.png">
+      <img src="bench/figures/1-overview-light.png" alt="Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, and MScompress, on three files" width="100%">
+    </picture>
+  </a>
 </p>
 
-- **Size:** mzarc's exact archive is smaller than those of `zstd -3`, `gzip -6`, and `xz -6` on all 19 files: by 0.6% to 7.5% where the arrays of the mzML are in zlib already, as in most files, and by 8.3% to 30.9% where they are not.
-- **Speed and memory:** it takes about as long as `zstd -3`, and at most 5.3 MiB on files of up to 578 MiB. `xz -6` takes 80 to 212 times as long to compress.
-- **Lossy mode:** its archives are 5% to 41% of the mzML. It takes 3.5 to 8.2 times as long to compress as the exact mode, and 5.8 to 8.9 times as long to restore.
-- **MScompress** gives back the same values, not the same bytes. Its archives are smaller than mzarc's exact ones on 7 of the 19 files, by 2.7% to 22.4%. It takes 82 to 196 times as long to restore, and up to 1,632 MiB of memory.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/figures/2-files-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="bench/figures/2-files-light.png">
-    <img src="bench/figures/2-files-light.png" alt="Archive size on every file for mzarc's two modes, the smallest of zstd, gzip, and xz, and MScompress, with the share by which mzarc's exact archive is smaller than the smallest of the three" width="100%">
-  </picture>
-</p>
-
-Every tool runs on one thread. The rows are of different days, because mzarc is measured for every version and the others only once, so speeds within 20% of each other count as equal. [bench/README.md](bench/README.md) has every number, and shows when compressing pays on a network, what four threads change, and where mzarc is not best.
-
-<!-- End of the benchmark -->
+[bench/README.md](bench/README.md) has more files, every number, and how they are measured.
 
 ## How it works
 
@@ -112,16 +97,6 @@ A **lossy archive** holds the same document with rounded peaks, in the same bloc
 - An intensity keeps its first 12 binary digits, so it changes by at most 0.025%, and a count below 4,096 not at all.
 - A 64-bit m/z goes to the nearest 0.000002 Da, so it changes by at most 0.000001 Da. It stays exact where all values of its array are 32-bit values stored as 64-bit ones, as many instruments write them. 32-bit m/z arrays always stay exact.
 - Arrays that the file holds in zlib are stored without it, whatever they are, because zlib hides their values from the compressor. `decode` compresses them again, and writes the lengths, the index, and the checksum that fit.
-
-So how much smaller a file gets depends on its arrays. The text and numbers around them nearly vanish in both modes:
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/figures/3-parts-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="bench/figures/3-parts-light.png">
-    <img src="bench/figures/3-parts-light.png" alt="Stacked bars of text and numbers against arrays, for four mzML files and their exact and lossy archives" width="100%">
-  </picture>
-</p>
 
 A command that fails leaves the output file that was there. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
 
@@ -140,11 +115,7 @@ zig build ci --release=fast --summary all
 
 The combined gate runs the tests, and then checks the installed program: round trips, what it prints and refuses, and that every command works on a file larger than the memory it is given. It does not require Python or local mzML data.
 
-The benchmark measures one file of yours beside the other tools, or every file of its own list. It needs the tools it compares ([tool notes](tools/README.md)) and the Python environment of `bench/setup.sh`; [bench/README.md](bench/README.md#run-it) says more:
-
-```bash
-bash bench/run.sh FILE.mzML
-```
+[bench/README.md](bench/README.md#run-it) says how to run the benchmark.
 
 Repository responsibilities stay narrow:
 
@@ -155,8 +126,6 @@ tools/       Smoke test and peer-build commands
 validation/  Comparison of two mzML files, which the benchmark checks archives with
 bench/       Benchmark: the script that measures, its rows, and the page and figures made from them
 ```
-
-Real files live outside the repository; the benchmark looks for them below `~/Github/data/mzml`, or below the folder that `MZARC_DATA` names.
 
 The Zig source package contains the binary build, its tests, the license, and release notes. Benchmarks, peer binaries, and local development files remain repository-only.
 

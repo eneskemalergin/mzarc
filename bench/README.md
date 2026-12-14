@@ -258,9 +258,9 @@ Against the exact mode, on one thread unless it says otherwise:
 ## Run it
 
 ```bash
-bash bench/setup.sh              # the Python environment of the pages
+bash bench/setup.sh              # the Python environment of this page
 bash tools/build_mscompress.sh   # MScompress
-bash bench/run.sh                # every file, and then these pages
+bash bench/run.sh                # every file, and then this page
 bash bench/run.sh FILE.mzML      # one file of your own
 bash bench/run.sh --check        # the harness itself
 ```
@@ -268,7 +268,7 @@ bash bench/run.sh --check        # the harness itself
 - `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds each file of [inputs.tsv](inputs.tsv) by its size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
 - It measures mzarc and uses the rows of the other tools again, which takes a few minutes. `--peers` measures those anew, which takes about an hour.
 - [results/rows.tsv](results/rows.tsv) has every measured number, one row for each method on each file, and [results/files.tsv](results/files.tsv) what is in each file and how its run went.
-- [report.py](report.py) makes this page, the benchmark part of the README, and the figures from them. Their words are in [text/](text), with a name where a number goes.
+- [report.py](report.py) makes this page and its figures from them. The words are in [page.md](page.md), with a name where a number goes.
 - One file of your own gets a report below `tmp/bench/runs/`, and changes nothing here.
 
 ## Versions

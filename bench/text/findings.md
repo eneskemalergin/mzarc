@@ -1,4 +1,0 @@
-- **Size:** mzarc's exact archive is smaller than those of `zstd -3`, `gzip -6`, and `xz -6` on $ahead files: by $gain_zlib where the arrays of the mzML are in zlib already, as in most files, and by $gain_plain where they are not.
-- **Speed and memory:** it takes $pace, and at most $memory MiB on files of up to $largest MiB. `xz -6` takes $xz_compress times as long to compress.
-- **Lossy mode:** its archives are $lossy_size of the mzML. It takes $lossy_compress times as long to compress as the exact mode, and $lossy_restore times as long to restore.
-- **MScompress** gives back the same values, not the same bytes. Its archives are smaller than mzarc's exact ones on $other_ahead files, by $other_gain. It takes $other_restore times as long to restore, and up to $other_memory MiB of memory.
