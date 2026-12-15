@@ -297,12 +297,13 @@ test "[edge] - [lossy mode]: an offset of the index that leads nowhere stays" {
     try std.testing.expectEqualStrings(document, restored);
 }
 
+const BEFORE_ARRAY = HEAD ++ "<referenceableParamGroupList><referenceableParamGroup id=\"g\"><cvParam accession=\"" ++ FLOAT32 ++
+    "\"/><cvParam accession=\"" ++ PLAIN ++ "\"/></referenceableParamGroup></referenceableParamGroupList>" ++
+    "<run><spectrumList><spectrum defaultArrayLength=\"2\">";
+
 fn expectKept(files: *Files, spectrum: []const u8, changed: u64) !void {
-    const terms = "<cvParam accession=\"" ++ FLOAT32 ++ "\"/><cvParam accession=\"" ++ PLAIN ++ "\"/>";
-    const groups = "<referenceableParamGroupList><referenceableParamGroup id=\"g\">" ++ terms ++
-        "</referenceableParamGroup></referenceableParamGroupList>";
     const document = try std.mem.concat(allocator, u8, &.{
-        HEAD ++ groups ++ "<run><spectrumList><spectrum defaultArrayLength=\"2\">",
+        BEFORE_ARRAY,
         spectrum,
         "</spectrum></spectrumList></run></mzML></indexedmzML>",
     });
@@ -344,11 +345,12 @@ test "[edge] - [lossy mode]: an array it cannot replace exactly stays as it is" 
         "<binaryDataArray encodedLength=\" 24\">" ++ zlib ++ "<binary>" ++ deflated ++ "</binary>" ++ close,
         "<binaryDataArray encodedLength=\"&#50;4\">" ++ zlib ++ "<binary>" ++ deflated ++ "</binary>" ++ close,
         "<binaryDataArray encodedLength=\"24\">" ++ zlib ++ "<binary>eJw7e+aM7ayZ<!-- a comment -->kg4AFqIELw==</binary>" ++ close,
+        "<binaryDataArray encodedLength=\"24\"><!-- <binary> -->" ++ zlib ++ "<binary>" ++ deflated ++ "</binary>" ++ close,
         "<binaryDataArray>" ++ zlib ++ "<binary>" ++ deflated ++ "</binary>" ++ close,
         "<binaryDataArray arrayLength=\"3\" encodedLength=\"24\">" ++ zlib ++ "<binary>" ++ deflated ++ "</binary>" ++ close,
     }) |spectrum| try expectKept(&files, spectrum, 0);
 
-    const longest: [1 << 20]u8 = @splat(' ');
+    const longest: [64 << 10]u8 = @splat(' ');
     for ([_]u64{ 1, 0 }) |changed| {
         const spaces = longest[2 + zlib.len + "<binary>".len ..];
         const spectrum = try std.mem.concat(allocator, u8, &.{

@@ -127,7 +127,7 @@ fn compareRecords(totals: *Totals, sides: *const [2]Side, before: ?Record, after
 fn mzWithin(totals: *Totals, values: []const f64, others: []const f64) bool {
     for (values, others) |before, after| {
         const off = @abs(before - after);
-        const rounding = 4 * std.math.floatEps(f64) * (before + MZ_LIMIT);
+        const rounding = 4 * std.math.floatEps(f64) * (@abs(before) + MZ_LIMIT);
         if (!(off <= MZ_LIMIT + rounding)) return false;
         totals.mz_error = @max(totals.mz_error, off);
     }
@@ -154,6 +154,7 @@ test "[failure] - [limits]: finds an m/z just past its limit" {
     for ([_]f64{ 100.5 - 1.001e-6, std.math.nan(f64) }) |wrong| {
         try std.testing.expect(!mzWithin(&totals, &values, &.{ wrong, 1999.99 }));
     }
+    try std.testing.expect(mzWithin(&totals, &.{-5e8 - 13 * 0x1p-24}, &.{-5e8 - 13 * 0x1p-24 + 9.6e-7}));
 }
 
 test "[failure] - [limits]: finds an intensity just past its limit, and a zero or a sign that changed" {

@@ -20,7 +20,7 @@ const Term = mzml.model.Terms;
 const MZ_STEPS = 500_000;
 const INTENSITY_DIGITS = 12;
 const MAX_ARRAY_BYTES = 8 << 20;
-const MAX_HELD_BYTES = 1 << 20;
+const MAX_HELD_BYTES = 64 << 10;
 const MAX_RECORDS = 1 << 23;
 const MAX_INDENTATION = 64;
 const FIRST_NO_MARK = 8;
@@ -132,7 +132,7 @@ const Rounder = struct {
     records: std.ArrayList(u64) = .empty,
     index: ?u64 = null,
     copied: u64 = 0,
-    window: [64 * 1024]u8 = undefined,
+    window: [MAX_HELD_BYTES]u8 = undefined,
     in_window: Span = .{ .start = 0, .end = 0 },
 
     fn deinit(self: *Rounder) void {
@@ -288,13 +288,22 @@ const Rounder = struct {
         };
         if (!text.plain) return false;
         if (encoding.pipeline == .zlib) {
-            if (span.start - array.digits.?.end > MAX_HELD_BYTES) return false;
-            try self.replace(array.digits.?, .zlib_array);
+            const digits = array.digits.?;
+            try self.copyTo(digits.start);
+            if (!try self.isNextArray(digits.end, span.start)) return false;
+            try self.replace(digits, .zlib_array);
         } else if (span.end - span.start != arrays.base64Length(bytes.len)) return false;
         try self.copyTo(span.start);
         try arrays.writeBase64(self.out, bytes);
         self.copied = span.end;
         return true;
+    }
+
+    fn isNextArray(self: *Rounder, from: u64, start: u64) !bool {
+        if (start - from > MAX_HELD_BYTES) return false;
+        const len: usize = @intCast(start - from);
+        const tags = (try self.sourceAt(from, len))[0..len];
+        return std.mem.indexOf(u8, tags, blocks.OPEN_TAG) == len - blocks.OPEN_TAG.len;
     }
 
     fn roundAll(self: *Rounder, comptime T: type, values: []const T, is_mz: bool) ![]const u8 {
