@@ -2,12 +2,20 @@
 
 # Benchmarks
 
-mzarc beside the tools people use to shrink mzML files: the size of the archives on 19 files from different instruments, and speed and memory on three of them. Everything is relative to the mzML file.
+How small, how fast, and with how much memory mzarc compresses mzML files, next to zstd, gzip, xz, and MScompress. The sizes are from 19 files of different instruments, speed and memory from three of them.
 
-- **Size:** mzarc's exact archive is smaller than those of `zstd -3`, `gzip -6`, and `xz -6` on all 19 files: by 0.6% to 7.5% where the arrays of the mzML are in zlib already, as in most files, and by 8.3% to 30.9% where they are not.
-- **Speed and memory:** it takes about as long as `zstd -3`, and at most 5.3 MiB on files of up to 578 MiB. `xz -6` takes 80 to 212 times as long to compress.
-- **Lossy mode:** its archives are 5% to 41% of the mzML. It takes 3.5 to 8.2 times as long to compress as the exact mode, and 5.8 to 8.9 times as long to restore.
-- **MScompress** gives back the same values, not the same bytes. Its archives are smaller than mzarc's exact ones on 7 of the 19 files, by 2.7% to 22.4%. It takes 82 to 196 times as long to restore, and up to 1,632 MiB of memory.
+What you get back after decompressing:
+
+- **mzarc exact, zstd, gzip, and xz:** the identical file.
+- **mzarc lossy:** the file with its m/z and intensity values rounded slightly, within [fixed limits](#what-the-lossy-mode-changes).
+- **MScompress:** a file with the same values, which is not identical to the original.
+
+## In short
+
+- **Size:** mzarc exact makes smaller archives than `zstd -3`, `gzip -6`, and `xz -6` on all 19 files. Compared with the best of the three they are 0.6% to 7.5% smaller (median 2.3%) where the mzML stores its peaks with zlib, as most do, and 8.3% to 30.9% where it stores them uncompressed.
+- **Speed and memory:** mzarc exact is at least as fast as `zstd -3`, at 1.1 to 1.4 times its speed, and needs at most 5.3 MiB of memory. `xz -6` takes 80 to 212 times as long to compress.
+- **Lossy mode:** the archives are 5% to 41% of the mzML. Compressing takes 3.5 to 8.2 times as long as with mzarc exact, and decompressing 5.8 to 8.9 times.
+- **MScompress:** the archives are smaller than those of mzarc exact on 7 of the 19 files, by 2.7% to 22.4%. Decompressing takes 82 to 196 times as long, and it needs 257 to 960 MiB of memory.
 
 ## Size, speed, and memory
 
@@ -15,120 +23,122 @@ mzarc beside the tools people use to shrink mzML files: the size of the archives
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="figures/1-overview-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="figures/1-overview-light.png">
-    <img src="figures/1-overview-light.png" alt="Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, and MScompress, on three files" width="100%">
+    <img src="figures/1-overview-light.png" alt="Bars of archive size, speed of compressing and decompressing, and peak memory for mzarc exact, mzarc lossy, zstd, gzip, xz, and MScompress, on three mzML files" width="100%">
   </picture>
 </p>
 
-Every tool runs on one thread. mzarc is measured for every version and the others only once, so the rows are of different days, and speeds within 20% of each other count as equal.
+- Speed is in MiB of mzML per second. Memory is the peak while compressing or decompressing, whichever is higher.
+- `-3` and `-6` are the default compression levels of zstd, gzip, and xz.
+- mzarc is timed again for every version, the other tools are not, so their times are from an earlier day. The machine is the same, but its speed varies from day to day. Differences in speed below 20% mean nothing.
 
 <details>
 <summary>Every number on 15HCD, with four threads too</summary>
 
-| Method                  | Threads | Restores      | Size (MiB) | % of mzML | Compress (MiB/s) | Restore (MiB/s) | Memory, compress | Memory, restore |
-| ----------------------- | ------- | ------------- | ---------: | --------: | ---------------: | --------------: | ---------------: | --------------: |
-| mzarc exact             | 1 / 1   | same bytes    |      22.66 |    30.00% |            420.3 |         1,084.3 |             5.28 |            3.03 |
-| mzarc lossy             | 1 / 1   | rounded peaks |      12.45 |    16.48% |            119.9 |           179.6 |            10.78 |           12.78 |
-| zstd -3 --single-thread | 1 / 1   | same bytes    |      23.63 |    31.27% |            332.5 |           938.6 |             5.34 |            4.64 |
-| gzip -6                 | 1 / 1   | same bytes    |      24.29 |    32.14% |             58.9 |           424.9 |             1.82 |            1.64 |
-| xz -6 -T1               | 1 / 1   | same bytes    |      23.39 |    30.96% |              5.3 |            83.1 |            94.85 |           10.09 |
-| MScompress -t1          | 1 / 1   | same values   |      21.63 |    28.63% |             84.3 |            13.2 |           254.54 |          256.68 |
-| zstd -3 -T4 [P]         | 4 / 1   | same bytes    |      23.61 |    31.26% |            946.7 |           916.2 |            74.61 |            4.64 |
-| pigz -6 -p1             | 1 / 1   | same bytes    |      24.08 |    31.87% |            113.2 |           408.6 |             2.91 |            2.23 |
-| pigz -6 -p4 [P]         | 4 / 4   | same bytes    |      24.08 |    31.87% |            407.2 |           474.1 |             4.66 |            2.17 |
-| xz -6 -T4 [P]           | 4 / 4   | same bytes    |      23.40 |    30.97% |             13.7 |           201.7 |           427.10 |          116.80 |
-| MScompress -t4 [P]      | 4 / 4   | same values   |      21.62 |    28.62% |            212.1 |            37.4 |           272.41 |          214.97 |
+| Method                  | Threads | After decompressing | Size (MiB) | % of mzML | Compress (MiB/s) | Decompress (MiB/s) | Memory, compress | Memory, decompress |
+| ----------------------- | ------- | ------------------- | ---------: | --------: | ---------------: | -----------------: | ---------------: | -----------------: |
+| mzarc exact             | 1 / 1   | identical file      |      22.66 |    30.00% |            420.3 |            1,084.3 |             5.28 |               3.03 |
+| mzarc lossy             | 1 / 1   | rounded peaks       |      12.45 |    16.48% |            119.9 |              179.6 |            10.78 |              12.78 |
+| zstd -3 --single-thread | 1 / 1   | identical file      |      23.63 |    31.27% |            332.5 |              938.6 |             5.34 |               4.64 |
+| gzip -6                 | 1 / 1   | identical file      |      24.29 |    32.14% |             58.9 |              424.9 |             1.82 |               1.64 |
+| xz -6 -T1               | 1 / 1   | identical file      |      23.39 |    30.96% |              5.3 |               83.1 |            94.85 |              10.09 |
+| MScompress -t1          | 1 / 1   | same values         |      21.63 |    28.63% |             84.3 |               13.2 |           254.54 |             256.68 |
+| zstd -3 -T4             | 4 / 1   | identical file      |      23.61 |    31.26% |            946.7 |              916.2 |            74.61 |               4.64 |
+| pigz -6 -p1             | 1 / 1   | identical file      |      24.08 |    31.87% |            113.2 |              408.6 |             2.91 |               2.23 |
+| pigz -6 -p4             | 4 / 4   | identical file      |      24.08 |    31.87% |            407.2 |              474.1 |             4.66 |               2.17 |
+| xz -6 -T4               | 4 / 4   | identical file      |      23.40 |    30.97% |             13.7 |              201.7 |           427.10 |             116.80 |
+| MScompress -t4          | 4 / 4   | same values         |      21.62 |    28.62% |            212.1 |               37.4 |           272.41 |             214.97 |
 
-| Method                  | Compress (ms) | IQR (ms) | Restore (ms) | IQR (ms) | Runs |   Measured |
-| ----------------------- | ------------: | -------: | -----------: | -------: | ---: | ---------: |
-| mzarc exact             |         179.8 |      6.3 |         69.7 |      3.0 |   15 | 2026-12-23 |
-| mzarc lossy             |         630.0 |     19.1 |        420.7 |      9.0 |   15 | 2026-12-23 |
-| zstd -3 --single-thread |         227.2 |      1.0 |         80.5 |      0.4 |    5 | 2026-12-04 |
-| gzip -6                 |       1,282.5 |     13.4 |        177.8 |      2.3 |    5 | 2026-12-04 |
-| xz -6 -T1               |      14,312.2 |    716.0 |        909.2 |     21.6 |    5 | 2026-12-04 |
-| MScompress -t1          |         896.3 |     10.4 |      5,722.0 |     28.1 |    5 | 2026-12-04 |
-| zstd -3 -T4 [P]         |          79.8 |      7.4 |         82.5 |      0.8 |    5 | 2026-12-04 |
-| pigz -6 -p1             |         667.5 |      8.4 |        184.9 |     10.5 |    5 | 2026-12-04 |
-| pigz -6 -p4 [P]         |         185.5 |      7.2 |        159.3 |     21.2 |    5 | 2026-12-04 |
-| xz -6 -T4 [P]           |       5,498.5 |    109.8 |        374.6 |      3.6 |    5 | 2026-12-04 |
-| MScompress -t4 [P]      |         356.2 |      6.4 |      2,020.8 |     30.4 |    5 | 2026-12-04 |
+| Method                  | Compress (ms) | IQR (ms) | Decompress (ms) | IQR (ms) | Runs |   Measured |
+| ----------------------- | ------------: | -------: | --------------: | -------: | ---: | ---------: |
+| mzarc exact             |         179.8 |      6.3 |            69.7 |      3.0 |   15 | 2026-12-23 |
+| mzarc lossy             |         630.0 |     19.1 |           420.7 |      9.0 |   15 | 2026-12-23 |
+| zstd -3 --single-thread |         227.2 |      1.0 |            80.5 |      0.4 |    5 | 2026-12-04 |
+| gzip -6                 |       1,282.5 |     13.4 |           177.8 |      2.3 |    5 | 2026-12-04 |
+| xz -6 -T1               |      14,312.2 |    716.0 |           909.2 |     21.6 |    5 | 2026-12-04 |
+| MScompress -t1          |         896.3 |     10.4 |         5,722.0 |     28.1 |    5 | 2026-12-04 |
+| zstd -3 -T4             |          79.8 |      7.4 |            82.5 |      0.8 |    5 | 2026-12-04 |
+| pigz -6 -p1             |         667.5 |      8.4 |           184.9 |     10.5 |    5 | 2026-12-04 |
+| pigz -6 -p4             |         185.5 |      7.2 |           159.3 |     21.2 |    5 | 2026-12-04 |
+| xz -6 -T4               |       5,498.5 |    109.8 |           374.6 |      3.6 |    5 | 2026-12-04 |
+| MScompress -t4          |         356.2 |      6.4 |         2,020.8 |     30.4 |    5 | 2026-12-04 |
 
-- Memory is in MiB. IQR is the quartile range of the runs. Threads are those of compressing and of restoring; `[P]` marks the methods with four.
-- 4 of 22 timings have a quartile range above 5% of their median. The widest: `pigz -6 -p4 [P]` restoring 13%, `zstd -3 -T4 [P]` compressing 9%, `pigz -6 -p1` restoring 6%.
-- The load averages of the machine (1, 5, 15 minutes) were 14.02 15.92 13.36 before mzarc's runs and 13.43 15.67 13.33 after them.
+- Threads are given for compressing / decompressing. Memory is the peak in MiB. IQR is the interquartile range: how far the middle half of the runs is spread.
+- In 4 of 22 timings the IQR is above 5% of the median. The widest: `pigz -6 -p4` decompressing 13%, `zstd -3 -T4` compressing 9%, `pigz -6 -p1` decompressing 6%.
+- The load of the machine (averages over 1, 5, and 15 minutes) was 14.02 15.92 13.36 before mzarc's runs and 13.43 15.67 13.33 after them.
 
 </details>
 
 <details>
 <summary>Every number on KOR2491, with four threads too</summary>
 
-| Method                  | Threads | Restores      | Size (MiB) | % of mzML | Compress (MiB/s) | Restore (MiB/s) | Memory, compress | Memory, restore |
-| ----------------------- | ------- | ------------- | ---------: | --------: | ---------------: | --------------: | ---------------: | --------------: |
-| mzarc exact             | 1 / 1   | same bytes    |      52.99 |    70.99% |            451.7 |           715.1 |             3.28 |            2.53 |
-| mzarc lossy             | 1 / 1   | rounded peaks |      25.99 |    34.82% |             55.3 |            80.8 |             4.53 |            3.53 |
-| zstd -3 --single-thread | 1 / 1   | same bytes    |      54.11 |    72.49% |            398.4 |           650.7 |             5.15 |            4.61 |
-| gzip -6                 | 1 / 1   | same bytes    |      54.86 |    73.49% |             23.9 |           216.5 |             1.88 |            1.65 |
-| xz -6 -T1               | 1 / 1   | same bytes    |      53.74 |    71.99% |              2.2 |            38.3 |            94.91 |           10.16 |
-| MScompress -t1          | 1 / 1   | same values   |      49.97 |    66.94% |             35.5 |             3.6 |           288.96 |          450.73 |
-| zstd -3 -T4 [P]         | 4 / 1   | same bytes    |      54.08 |    72.45% |            812.1 |           637.2 |            86.65 |            4.67 |
-| pigz -6 -p1             | 1 / 1   | same bytes    |      54.54 |    73.06% |             52.5 |           248.8 |             2.90 |            2.16 |
-| pigz -6 -p4 [P]         | 4 / 4   | same bytes    |      54.54 |    73.06% |            195.0 |           265.5 |             5.16 |            2.17 |
-| xz -6 -T4 [P]           | 4 / 4   | same bytes    |      53.68 |    71.92% |              6.5 |           105.9 |           448.34 |          153.13 |
-| MScompress -t4 [P]      | 4 / 4   | same values   |      50.02 |    67.01% |            104.0 |            12.5 |           406.73 |          429.11 |
+| Method                  | Threads | After decompressing | Size (MiB) | % of mzML | Compress (MiB/s) | Decompress (MiB/s) | Memory, compress | Memory, decompress |
+| ----------------------- | ------- | ------------------- | ---------: | --------: | ---------------: | -----------------: | ---------------: | -----------------: |
+| mzarc exact             | 1 / 1   | identical file      |      52.99 |    70.99% |            451.7 |              715.1 |             3.28 |               2.53 |
+| mzarc lossy             | 1 / 1   | rounded peaks       |      25.99 |    34.82% |             55.3 |               80.8 |             4.53 |               3.53 |
+| zstd -3 --single-thread | 1 / 1   | identical file      |      54.11 |    72.49% |            398.4 |              650.7 |             5.15 |               4.61 |
+| gzip -6                 | 1 / 1   | identical file      |      54.86 |    73.49% |             23.9 |              216.5 |             1.88 |               1.65 |
+| xz -6 -T1               | 1 / 1   | identical file      |      53.74 |    71.99% |              2.2 |               38.3 |            94.91 |              10.16 |
+| MScompress -t1          | 1 / 1   | same values         |      49.97 |    66.94% |             35.5 |                3.6 |           288.96 |             450.73 |
+| zstd -3 -T4             | 4 / 1   | identical file      |      54.08 |    72.45% |            812.1 |              637.2 |            86.65 |               4.67 |
+| pigz -6 -p1             | 1 / 1   | identical file      |      54.54 |    73.06% |             52.5 |              248.8 |             2.90 |               2.16 |
+| pigz -6 -p4             | 4 / 4   | identical file      |      54.54 |    73.06% |            195.0 |              265.5 |             5.16 |               2.17 |
+| xz -6 -T4               | 4 / 4   | identical file      |      53.68 |    71.92% |              6.5 |              105.9 |           448.34 |             153.13 |
+| MScompress -t4          | 4 / 4   | same values         |      50.02 |    67.01% |            104.0 |               12.5 |           406.73 |             429.11 |
 
-| Method                  | Compress (ms) | IQR (ms) | Restore (ms) | IQR (ms) | Runs |   Measured |
-| ----------------------- | ------------: | -------: | -----------: | -------: | ---: | ---------: |
-| mzarc exact             |         165.3 |      7.7 |        104.4 |      8.0 |   15 | 2026-12-23 |
-| mzarc lossy             |       1,349.0 |     68.7 |        923.9 |     75.2 |   15 | 2026-12-23 |
-| zstd -3 --single-thread |         187.4 |      8.3 |        114.7 |      1.8 |    5 | 2026-12-04 |
-| gzip -6                 |       3,122.0 |     43.9 |        344.8 |      9.6 |    5 | 2026-12-04 |
-| xz -6 -T1               |      33,215.1 |    423.8 |      1,951.1 |    151.6 |    5 | 2026-12-04 |
-| MScompress -t1          |       2,104.2 |      5.3 |     20,457.1 |     16.0 |    5 | 2026-12-04 |
-| zstd -3 -T4 [P]         |          91.9 |      6.0 |        117.2 |      5.8 |    5 | 2026-12-04 |
-| pigz -6 -p1             |       1,421.3 |      7.5 |        300.1 |      2.7 |    5 | 2026-12-04 |
-| pigz -6 -p4 [P]         |         382.8 |      9.8 |        281.1 |     19.2 |    5 | 2026-12-04 |
-| xz -6 -T4 [P]           |      11,458.6 |    346.4 |        704.7 |     20.4 |    5 | 2026-12-04 |
-| MScompress -t4 [P]      |         717.6 |      8.3 |      5,952.0 |     27.8 |    5 | 2026-12-04 |
+| Method                  | Compress (ms) | IQR (ms) | Decompress (ms) | IQR (ms) | Runs |   Measured |
+| ----------------------- | ------------: | -------: | --------------: | -------: | ---: | ---------: |
+| mzarc exact             |         165.3 |      7.7 |           104.4 |      8.0 |   15 | 2026-12-23 |
+| mzarc lossy             |       1,349.0 |     68.7 |           923.9 |     75.2 |   15 | 2026-12-23 |
+| zstd -3 --single-thread |         187.4 |      8.3 |           114.7 |      1.8 |    5 | 2026-12-04 |
+| gzip -6                 |       3,122.0 |     43.9 |           344.8 |      9.6 |    5 | 2026-12-04 |
+| xz -6 -T1               |      33,215.1 |    423.8 |         1,951.1 |    151.6 |    5 | 2026-12-04 |
+| MScompress -t1          |       2,104.2 |      5.3 |        20,457.1 |     16.0 |    5 | 2026-12-04 |
+| zstd -3 -T4             |          91.9 |      6.0 |           117.2 |      5.8 |    5 | 2026-12-04 |
+| pigz -6 -p1             |       1,421.3 |      7.5 |           300.1 |      2.7 |    5 | 2026-12-04 |
+| pigz -6 -p4             |         382.8 |      9.8 |           281.1 |     19.2 |    5 | 2026-12-04 |
+| xz -6 -T4               |      11,458.6 |    346.4 |           704.7 |     20.4 |    5 | 2026-12-04 |
+| MScompress -t4          |         717.6 |      8.3 |         5,952.0 |     27.8 |    5 | 2026-12-04 |
 
-- Memory is in MiB. IQR is the quartile range of the runs. Threads are those of compressing and of restoring; `[P]` marks the methods with four.
-- 6 of 22 timings have a quartile range above 5% of their median. The widest: `mzarc lossy` restoring 8%, `xz -6 -T1` restoring 8%, `mzarc exact` restoring 8%.
-- The load averages of the machine (1, 5, 15 minutes) were 13.43 15.67 13.33 before mzarc's runs and 12.24 15.15 13.28 after them.
+- Threads are given for compressing / decompressing. Memory is the peak in MiB. IQR is the interquartile range: how far the middle half of the runs is spread.
+- In 6 of 22 timings the IQR is above 5% of the median. The widest: `mzarc lossy` decompressing 8%, `xz -6 -T1` decompressing 8%, `mzarc exact` decompressing 8%.
+- The load of the machine (averages over 1, 5, and 15 minutes) was 13.43 15.67 13.33 before mzarc's runs and 12.24 15.15 13.28 after them.
 
 </details>
 
 <details>
 <summary>Every number on crosslink, with four threads too</summary>
 
-| Method                  | Threads | Restores      | Size (MiB) | % of mzML | Compress (MiB/s) | Restore (MiB/s) | Memory, compress | Memory, restore |
-| ----------------------- | ------- | ------------- | ---------: | --------: | ---------------: | --------------: | ---------------: | --------------: |
-| mzarc exact             | 1 / 1   | same bytes    |     265.35 |    70.61% |            522.6 |           907.9 |             4.28 |            2.78 |
-| mzarc lossy             | 1 / 1   | rounded peaks |      63.63 |    16.93% |            110.5 |           155.2 |             5.20 |            4.53 |
-| zstd -3 --single-thread | 1 / 1   | same bytes    |     267.01 |    71.05% |            472.7 |           638.0 |             5.15 |            4.45 |
-| gzip -6                 | 1 / 1   | same bytes    |     269.97 |    71.84% |             25.6 |           248.5 |             1.83 |            1.62 |
-| xz -6 -T1               | 1 / 1   | same bytes    |     270.54 |    71.99% |              2.5 |            37.6 |            94.91 |           10.08 |
-| MScompress -t1          | 1 / 1   | same values   |     276.53 |    73.58% |             67.9 |            10.4 |           630.95 |          960.10 |
-| zstd -3 -T4 [P]         | 4 / 1   | same bytes    |     266.97 |    71.04% |          1,501.1 |           639.2 |            91.15 |            4.66 |
-| pigz -6 -p1             | 1 / 1   | same bytes    |     268.74 |    71.51% |             54.6 |           263.2 |             2.73 |            2.20 |
-| pigz -6 -p4 [P]         | 4 / 4   | same bytes    |     268.74 |    71.51% |            207.0 |           276.6 |             5.15 |            2.16 |
-| xz -6 -T4 [P]           | 4 / 4   | same bytes    |     270.54 |    71.99% |              9.7 |           144.1 |           592.61 |          262.05 |
-| MScompress -t4 [P]      | 4 / 4   | same values   |     276.61 |    73.60% |            168.8 |            28.7 |           773.46 |        1,379.36 |
+| Method                  | Threads | After decompressing | Size (MiB) | % of mzML | Compress (MiB/s) | Decompress (MiB/s) | Memory, compress | Memory, decompress |
+| ----------------------- | ------- | ------------------- | ---------: | --------: | ---------------: | -----------------: | ---------------: | -----------------: |
+| mzarc exact             | 1 / 1   | identical file      |     265.35 |    70.61% |            522.6 |              907.9 |             4.28 |               2.78 |
+| mzarc lossy             | 1 / 1   | rounded peaks       |      63.63 |    16.93% |            110.5 |              155.2 |             5.20 |               4.53 |
+| zstd -3 --single-thread | 1 / 1   | identical file      |     267.01 |    71.05% |            472.7 |              638.0 |             5.15 |               4.45 |
+| gzip -6                 | 1 / 1   | identical file      |     269.97 |    71.84% |             25.6 |              248.5 |             1.83 |               1.62 |
+| xz -6 -T1               | 1 / 1   | identical file      |     270.54 |    71.99% |              2.5 |               37.6 |            94.91 |              10.08 |
+| MScompress -t1          | 1 / 1   | same values         |     276.53 |    73.58% |             67.9 |               10.4 |           630.95 |             960.10 |
+| zstd -3 -T4             | 4 / 1   | identical file      |     266.97 |    71.04% |          1,501.1 |              639.2 |            91.15 |               4.66 |
+| pigz -6 -p1             | 1 / 1   | identical file      |     268.74 |    71.51% |             54.6 |              263.2 |             2.73 |               2.20 |
+| pigz -6 -p4             | 4 / 4   | identical file      |     268.74 |    71.51% |            207.0 |              276.6 |             5.15 |               2.16 |
+| xz -6 -T4               | 4 / 4   | identical file      |     270.54 |    71.99% |              9.7 |              144.1 |           592.61 |             262.05 |
+| MScompress -t4          | 4 / 4   | same values         |     276.61 |    73.60% |            168.8 |               28.7 |           773.46 |           1,379.36 |
 
-| Method                  | Compress (ms) | IQR (ms) | Restore (ms) | IQR (ms) | Runs |   Measured |
-| ----------------------- | ------------: | -------: | -----------: | -------: | ---: | ---------: |
-| mzarc exact             |         719.1 |     98.0 |        414.0 |     20.2 |    9 | 2026-12-23 |
-| mzarc lossy             |       3,400.6 |     85.3 |      2,421.1 |    210.9 |    9 | 2026-12-23 |
-| zstd -3 --single-thread |         795.0 |      6.0 |        589.1 |      8.3 |    3 | 2026-12-04 |
-| gzip -6                 |      14,673.3 |    134.0 |      1,512.4 |     11.5 |    3 | 2026-12-04 |
-| xz -6 -T1               |     152,271.1 |  4,821.0 |     10,006.6 |    137.8 |    3 | 2026-12-04 |
-| MScompress -t1          |       5,538.6 |     62.4 |     35,984.4 |    210.0 |    3 | 2026-12-04 |
-| zstd -3 -T4 [P]         |         250.4 |     13.3 |        588.0 |      3.8 |    3 | 2026-12-04 |
-| pigz -6 -p1             |       6,880.1 |    351.3 |      1,427.7 |     19.5 |    3 | 2026-12-04 |
-| pigz -6 -p4 [P]         |       1,815.5 |     32.2 |      1,358.8 |     32.2 |    3 | 2026-12-04 |
-| xz -6 -T4 [P]           |      38,586.8 |  1,249.7 |      2,608.6 |      6.3 |    3 | 2026-12-04 |
-| MScompress -t4 [P]      |       2,226.3 |     47.9 |     13,104.1 |    168.0 |    3 | 2026-12-04 |
+| Method                  | Compress (ms) | IQR (ms) | Decompress (ms) | IQR (ms) | Runs |   Measured |
+| ----------------------- | ------------: | -------: | --------------: | -------: | ---: | ---------: |
+| mzarc exact             |         719.1 |     98.0 |           414.0 |     20.2 |    9 | 2026-12-23 |
+| mzarc lossy             |       3,400.6 |     85.3 |         2,421.1 |    210.9 |    9 | 2026-12-23 |
+| zstd -3 --single-thread |         795.0 |      6.0 |           589.1 |      8.3 |    3 | 2026-12-04 |
+| gzip -6                 |      14,673.3 |    134.0 |         1,512.4 |     11.5 |    3 | 2026-12-04 |
+| xz -6 -T1               |     152,271.1 |  4,821.0 |        10,006.6 |    137.8 |    3 | 2026-12-04 |
+| MScompress -t1          |       5,538.6 |     62.4 |        35,984.4 |    210.0 |    3 | 2026-12-04 |
+| zstd -3 -T4             |         250.4 |     13.3 |           588.0 |      3.8 |    3 | 2026-12-04 |
+| pigz -6 -p1             |       6,880.1 |    351.3 |         1,427.7 |     19.5 |    3 | 2026-12-04 |
+| pigz -6 -p4             |       1,815.5 |     32.2 |         1,358.8 |     32.2 |    3 | 2026-12-04 |
+| xz -6 -T4               |      38,586.8 |  1,249.7 |         2,608.6 |      6.3 |    3 | 2026-12-04 |
+| MScompress -t4          |       2,226.3 |     47.9 |        13,104.1 |    168.0 |    3 | 2026-12-04 |
 
-- Memory is in MiB. IQR is the quartile range of the runs. Threads are those of compressing and of restoring; `[P]` marks the methods with four.
-- 4 of 22 timings have a quartile range above 5% of their median. The widest: `mzarc exact` compressing 14%, `mzarc lossy` restoring 9%, `zstd -3 -T4 [P]` compressing 5%.
-- The load averages of the machine (1, 5, 15 minutes) were 12.24 15.15 13.28 before mzarc's runs and 9.21 12.97 12.69 after them.
+- Threads are given for compressing / decompressing. Memory is the peak in MiB. IQR is the interquartile range: how far the middle half of the runs is spread.
+- In 4 of 22 timings the IQR is above 5% of the median. The widest: `mzarc exact` compressing 14%, `mzarc lossy` decompressing 9%, `zstd -3 -T4` compressing 5%.
+- The load of the machine (averages over 1, 5, and 15 minutes) was 12.24 15.15 13.28 before mzarc's runs and 9.21 12.97 12.69 after them.
 
 </details>
 
@@ -138,16 +148,17 @@ Every tool runs on one thread. mzarc is measured for every version and the other
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="figures/2-files-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="figures/2-files-light.png">
-    <img src="figures/2-files-light.png" alt="Archive size on every file for mzarc's two modes, the smallest of zstd, gzip, and xz, and MScompress, with the share by which mzarc's exact archive is smaller than the smallest of the three" width="100%">
+    <img src="figures/2-files-light.png" alt="Archive size on every file for mzarc exact, mzarc lossy, the smallest of zstd, gzip, and xz, and MScompress, with how much smaller mzarc exact is than the smallest of the three" width="100%">
   </picture>
 </p>
 
-- Most mzML files keep their arrays in zlib. The exact mode has to give that zlib data back byte for byte, so it stores it as it is, and gains on the text and numbers around it. Where a file has no zlib, it compresses the arrays too.
-- MScompress undoes the zlib and later makes its own, so its archive can be smaller, and the restored file has other bytes.
-- The lossy mode gains nothing on a file without peaks, or with peaks that need no rounding.
+- **Peaks stored with zlib:** an exact archive has to give back the identical file, so it keeps the zlib data. It only drops the Base64 encoding, which makes up a quarter of that data in an mzML. The rest of what it saves is XML text.
+- **Peaks stored uncompressed:** here mzarc exact compresses the peaks too, so it saves much more.
+- **MScompress** unpacks the zlib data and makes new zlib data when it decompresses. That can make its archive smaller, and it is why its file is not identical.
+- **The lossy mode** saves nothing more on a file without peaks, or with peaks that need no rounding.
 
 <details>
-<summary>The sizes, and where the files are from</summary>
+<summary>All sizes, and where the files are from</summary>
 
 | File           | Instrument and method        | Dataset   | mzML (MiB) | Spectra | mzarc exact | mzarc lossy | zstd -3 | gzip -6 |  xz -6 | MScompress |
 | -------------- | ---------------------------- | --------- | ---------: | ------: | ----------: | ----------: | ------: | ------: | -----: | ---------: |
@@ -177,29 +188,29 @@ Every tool runs on one thread. mzarc is measured for every version and the other
 
 </details>
 
-## Where the bytes are
+## What takes the space
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="figures/3-parts-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="figures/3-parts-light.png">
-    <img src="figures/3-parts-light.png" alt="Stacked bars of text and numbers against arrays, for four mzML files and their exact and lossy archives" width="100%">
+    <img src="figures/3-parts-light.png" alt="Bars split into XML text and peak data, for four mzML files and their exact and lossy archives" width="100%">
   </picture>
 </p>
 
-Text and numbers are 61% of 15HCD, 4% of KOR2491, and 6% of crosslink. In the exact archives they take 1.0%, 0.1%, and 0.2% of the mzML. The rest is arrays, and how far an archive can shrink depends on them.
+The XML text is 61% of 15HCD, 4% of KOR2491, and 6% of crosslink. In the exact archives it takes 1.0%, 0.1%, and 0.2% of the size of the mzML. The rest is peak data, and that decides how small an archive can get. The last file stores its peaks uncompressed, so mzarc exact can shrink those too.
 
-## When compressing pays
+## When compressing saves time
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="figures/4-network-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="figures/4-network-light.png">
-    <img src="figures/4-network-light.png" alt="Curves of the time to compress, send, and restore a file against sending it as it is, by the speed of the connection, for six tools on three files" width="100%">
+    <img src="figures/4-network-light.png" alt="Lines of the total time to compress, send, and decompress a file at each connection speed, compared with sending the mzML as it is, for six tools on three files" width="100%">
   </picture>
 </p>
 
-Compressing, sending, and restoring one after the other takes less time than sending the mzML as it is, as long as the connection is slower than this:
+Compressing a file, sending it, and decompressing it is faster than sending the mzML as it is on every connection slower than this:
 
 | Tool        |      15HCD |    KOR2491 |  crosslink |
 | ----------- | ---------: | ---------: | ---------: |
@@ -210,7 +221,7 @@ Compressing, sending, and restoring one after the other takes less time than sen
 | xz -6       |  29 Mbit/s |   5 Mbit/s |   5 Mbit/s |
 | MScompress  |  68 Mbit/s |   9 Mbit/s |  20 Mbit/s |
 
-Which of mzarc's modes is quicker depends on the connection too: up to 107 to 361 Mbit/s the lossy one, because it sends less, and above that the exact one, because it works faster.
+The two lines of mzarc cross between 107 Mbit/s and 361 Mbit/s, depending on the file. On slower connections mzarc lossy takes less time in total, because it sends less. On faster ones mzarc exact does, because it computes less.
 
 ## What four threads change
 
@@ -222,60 +233,57 @@ Which of mzarc's modes is quicker depends on the connection too: up to 107 to 36
   </picture>
 </p>
 
-mzarc uses one thread. With four, `zstd -3` compresses 1.8 to 2.9 times as fast as mzarc, and needs 75 to 91 MiB instead of 5.1 to 5.3. It restores on one thread, whatever it is told.
+mzarc uses one thread. `zstd -3` compresses 2.0 to 3.2 times as fast with four threads as with one. That is 1.8 to 2.9 times as fast as mzarc exact, for 75 to 91 MiB of memory instead of 5.1 to 5.3. zstd always decompresses on one thread.
 
 ## What the lossy mode changes
 
-Every peak of these files was compared with the original. The limits are those of the format ([how it works](../README.md#how-it-works)):
+Every value in the 19 files was compared with the original:
 
-- **m/z:** at most 0.000001 Da, which is 0.002 ppm at m/z 500. The largest change found is 0.000001 Da.
-- **Intensity:** at most 1/4096 of its value, or 0.0244%. The largest change found is 0.0244%.
-- **Everything else:** nothing. Metadata, chromatograms, other arrays, and the XML text stay as they are.
+- **m/z** changes by at most 0.000001 Da, which is 0.002 ppm at m/z 500. The largest change found is 0.000001 Da.
+- **Intensity** changes by at most 0.0244% of its value (1/4096). The largest change found is 0.0244%.
+- **Nothing else changes:** metadata, chromatograms, and other arrays come back as they were. Only the array lengths, the index, and the checksum of the mzML are made to fit.
 
-## Where mzarc is not best
+## Where other tools are better
 
-Against the exact mode, on one thread unless it says otherwise:
+Compared with mzarc exact, on one thread unless it says otherwise:
 
 - **Size:** `MScompress` is smaller on 7 of the 19 files, by 2.7% to 22.4%: Orbitrap Lumos negative mode, Waters profile mode, Agilent GC-MS, Orbitrap Fusion PRM, Waters DDA with UV spectra, Orbitrap Lumos DDA, and Orbitrap Exploris 480 DIA.
 - **Speed:** `zstd -3` with four threads compresses 1.8 to 2.9 times as fast on all three timed files.
-- **Memory:** `gzip -6` needs 1.8 to 1.9 MiB on all three timed files, mzarc 3.3 to 5.3 MiB.
+- **Memory:** `gzip -6` needs 1.8 to 1.9 MiB on all three timed files, mzarc exact 3.3 to 5.3 MiB.
 
-## How the numbers are taken
+## How it is measured
 
-- **Right first.** An archive is restored and checked before its size or time counts. `cmp` compares the bytes. For MScompress and the lossy mode, [`validation/compare.zig`](../validation/compare.zig) compares every array of the restored file with the original. A tool that fails is named, with what went wrong.
-- **Medians.** Each command runs once without timing and then 3 to 15 times, each time into a file that does not exist yet. [zebrac](https://github.com/eneskemalergin/zebrac) starts it without a shell, and measures time and peak memory. The input is in the page cache.
-- **Steady.** Runs whose quartile range is above a tenth of their median are made again, at most twice, and the steadiest ones count.
-- **Once for the others.** The rows of the other tools are kept, because neither they nor the files change. The machine is the same, but its speed on a day is not, so speeds within 20% of each other count as equal.
-- **The program people get.** mzarc is the stripped release build for any CPU of its kind. The other tools are those of the Linux distribution, and MScompress is built from its source.
+- **Checks.** An archive counts only after it was decompressed and compared with the original: byte by byte with `cmp`, or value by value with [`validation/compare.zig`](../validation/compare.zig) for MScompress and mzarc lossy. If a tool fails, the page says so and why.
+- **Not checked:** the archives of `zstd -3`, `gzip -6`, and `xz -6` on the 16 files that are not timed. Only their size was taken.
+- **Timing.** Each command runs once without being timed, so that the file is in memory, and then 3 to 15 times. The median counts. If the middle half of the times spreads over more than 10% of the median, all runs are repeated, at most twice, and the steadiest set counts. [zebrac](https://github.com/eneskemalergin/zebrac) measures time and peak memory.
+- **Programs.** mzarc is the release build. zstd, gzip, xz, and pigz are the packages of the Linux distribution, and MScompress is built from source.
 
 ## Limits
 
-- One machine, with other programs running on it. Read the times beside each other, not as what another machine takes.
-- Only three files are timed.
-- One exception to right first: the archives of `zstd -3`, `gzip -6`, and `xz -6` on the 16 files that are not timed were not restored.
-- mzarc's lossy mode has no other lossy tool beside it here. MS-Numpress works inside an mzML, on single arrays.
+- It is one machine, with other programs running on it. Compare the tools with each other, not with times from elsewhere.
+- Speed and memory are from three files only.
+- No other lossy tool is compared with mzarc lossy yet.
 
 ## Run it
 
 ```bash
-bash bench/setup.sh              # the Python environment of this page
+bash bench/setup.sh              # the Python environment for the figures
 bash tools/build_mscompress.sh   # MScompress
-bash bench/run.sh                # every file, and then this page
-bash bench/run.sh FILE.mzML      # one file of your own
-bash bench/run.sh --check        # the harness itself
+bash bench/run.sh                # all files, then this page
+bash bench/run.sh FILE.mzML      # one file of your own, with a report below tmp/bench/runs/
+bash bench/run.sh --check        # tests the benchmark itself
 ```
 
-- `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds each file of [inputs.tsv](inputs.tsv) by its size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
-- It measures mzarc and uses the rows of the other tools again, which takes a few minutes. `--peers` measures those anew, which takes about an hour.
-- [results/rows.tsv](results/rows.tsv) has every measured number, one row for each method on each file, and [results/files.tsv](results/files.tsv) what is in each file and how its run went.
-- [report.py](report.py) makes this page and its figures from them. The words are in [page.md](page.md), with a name where a number goes.
-- One file of your own gets a report below `tmp/bench/runs/`, and changes nothing here.
+- `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds the files of [inputs.tsv](inputs.tsv) by their size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
+- It times mzarc and takes the results of the other tools from the last run, which makes it a matter of minutes. `--peers` times those again too, which takes about an hour.
+- Between two releases, `--version` names the version that the build is for, as in `--version 0.6.0`.
+- [results/rows.tsv](results/rows.tsv) has every number, one row for each tool and file. [results/files.tsv](results/files.tsv) says what is in each file and how its run went. [report.py](report.py) makes this page from them, with the words of [page.md](page.md).
 
 ## Versions
 
-- `mzarc 0.5.0-13-gafdad68`: 2026-12-23
+- `mzarc 0.6.0`: 2026-12-23
 - `MScompress 1.0.16`: 2026-12-04 and 2026-12-23
 - `pigz 2.8`: 2026-12-04
 - `zstd 1.6.0`, `gzip 1.14`, and `xz 5.8.2`: 2026-12-03 and 2026-12-04
-- mzarc is built from commit `afdad68` with Zig 0.16.0 and zmz 0.2.0.
+- mzarc is built from commit `afdad68` with Zig 0.16.0 and zmz 0.2.0, the library that reads mzML for the lossy mode.
 - AMD Ryzen 9 3950X 16-Core Processor, Linux 7.3.10-300.fc45.x86_64 x86_64 GNU/Linux, frequency governor powersave, `zebrac 0.6.2`

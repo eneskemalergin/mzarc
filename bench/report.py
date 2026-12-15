@@ -15,31 +15,27 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import figures  # noqa: E402
-from rows import BENCH, GENERAL, MAIN, MIB, TOOLS, break_even, gain, load, lossy_until  # noqa: E402
+from rows import BENCH, GENERAL, MAIN, MIB, TOOLS, break_even, count, gain, load, lossy_until  # noqa: E402
 
 EXACT, LOSSY, OTHER = "mzarc exact", "mzarc lossy", "MScompress"
-RESTORES = {"exact": "same bytes", "values": "same values", "lossy": "rounded peaks"}
+GIVES_BACK = {"exact": "identical file", "values": "same values", "lossy": "rounded peaks"}
 CLOSE = 1.2  # the same program can differ by this much from one day to another
-SPREAD = 5  # a quartile range above this many percent of the median is named
+SPREAD = 5  # an interquartile range above this many percent of the median is named
 TOO_SMALL = 1 << 20  # the times on a smaller file are those of starting a program
 FIGURES = {
-    "overview": "Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, "
-                "and MScompress, on three files",
-    "files": "Archive size on every file for mzarc's two modes, the smallest of zstd, gzip, and xz, and MScompress, with the share by "
-             "which mzarc's exact archive is smaller than the smallest of the three",
-    "parts": "Stacked bars of text and numbers against arrays, for four mzML files and their exact and lossy archives",
-    "network": "Curves of the time to compress, send, and restore a file against sending it as it is, by the speed of the connection, "
-               "for six tools on three files",
+    "overview": "Bars of archive size, speed of compressing and decompressing, and peak memory for mzarc exact, mzarc lossy, zstd, gzip, "
+                "xz, and MScompress, on three mzML files",
+    "files": "Archive size on every file for mzarc exact, mzarc lossy, the smallest of zstd, gzip, and xz, and MScompress, with how much "
+             "smaller mzarc exact is than the smallest of the three",
+    "parts": "Bars split into XML text and peak data, for four mzML files and their exact and lossy archives",
+    "network": "Lines of the total time to compress, send, and decompress a file at each connection speed, compared with sending the mzML "
+               "as it is, for six tools on three files",
     "threads": "Speed and memory of zstd, pigz, xz, and MScompress on one thread and on four, with mzarc's one thread beside them, on "
                "three files",
 }
 
 
 # --- Words and tables ---
-
-def count(n):
-    return "no one two three four five six seven eight nine".split()[n] if n < 10 else f"{n:,}"
-
 
 def all_of(some, total):
     if some == total:
@@ -101,34 +97,39 @@ def ratios(files, name, other, key):
 
 
 def pace(timed):
-    """How long mzarc takes beside `zstd -3`, by the middle of its times for compressing and restoring."""
-    times = sorted(ratios(timed, EXACT, "zstd -3", "encode_ms") + ratios(timed, EXACT, "zstd -3", "decode_ms"))
-    middle = times[len(times) // 2]
-    return "about as long as `zstd -3`" if 1 / 1.5 < middle < 1.5 else f"{middle:.1f} times as long as `zstd -3`"
+    """How fast mzarc is beside `zstd -3`, over compressing and decompressing every timed file."""
+    speeds = ratios(timed, EXACT, "zstd -3", "encode_rate") + ratios(timed, EXACT, "zstd -3", "decode_rate")
+    words = "at least as fast as" if min(speeds) >= 1 else "slower than" if max(speeds) < 1 else "about as fast as"
+    return f"{words} `zstd -3`, at {span(speeds, '{:.1f}')} times its speed"
+
+
+def plain(row):
+    """A method without the mark that its row has when it uses four threads."""
+    return row["method"].replace(" [P]", "")
 
 
 def every_number(file):
     """The tables of one timed file with every method, and how its run went."""
     rows = list(file["methods"].values())
     results = table(
-        ["Method", "Threads", "Restores", "Size (MiB)", "% of mzML", "Compress (MiB/s)", "Restore (MiB/s)", "Memory, compress",
-         "Memory, restore"],
-        [[r["method"], r["threads"], RESTORES[r["kind"]], f"{r['bytes'] / MIB:,.2f}", f"{r['percent']:.2f}%", f"{r['encode_rate']:,.1f}",
+        ["Method", "Threads", "After decompressing", "Size (MiB)", "% of mzML", "Compress (MiB/s)", "Decompress (MiB/s)",
+         "Memory, compress", "Memory, decompress"],
+        [[plain(r), r["threads"], GIVES_BACK[r["kind"]], f"{r['bytes'] / MIB:,.2f}", f"{r['percent']:.2f}%", f"{r['encode_rate']:,.1f}",
           f"{r['decode_rate']:,.1f}", f"{r['encode_memory']:,.2f}", f"{r['decode_memory']:,.2f}"] for r in rows], words=3)
     times = table(
-        ["Method", "Compress (ms)", "IQR (ms)", "Restore (ms)", "IQR (ms)", "Runs", "Measured"],
-        [[r["method"], f"{r['encode_ms']:,.1f}", f"{r['encode_iqr']:,.1f}", f"{r['decode_ms']:,.1f}", f"{r['decode_iqr']:,.1f}",
+        ["Method", "Compress (ms)", "IQR (ms)", "Decompress (ms)", "IQR (ms)", "Runs", "Measured"],
+        [[plain(r), f"{r['encode_ms']:,.1f}", f"{r['encode_iqr']:,.1f}", f"{r['decode_ms']:,.1f}", f"{r['decode_iqr']:,.1f}",
           r["samples"], r["measured"]] for r in rows])
-    notes = ["- Memory is in MiB. IQR is the quartile range of the runs. Threads are those of compressing and of restoring; `[P]` marks "
-             "the methods with four."]
-    notes += [f"- `{r['method']}` is not measured: {r['note']}." for r in file["failed"]]
-    spreads = sorted(((100 * r[f"{side}_iqr"] / r[f"{side}_ms"], f"`{r['method']}` {word}") for r in rows
-                      for side, word in (("encode", "compressing"), ("decode", "restoring"))), reverse=True)
+    notes = ["- Threads are given for compressing / decompressing. Memory is the peak in MiB. IQR is the interquartile range: how far the "
+             "middle half of the runs is spread."]
+    notes += [f"- `{plain(r)}` is not measured: {r['note']}." for r in file["failed"]]
+    spreads = sorted(((100 * r[f"{side}_iqr"] / r[f"{side}_ms"], f"`{plain(r)}` {word}") for r in rows
+                      for side, word in (("encode", "compressing"), ("decode", "decompressing"))), reverse=True)
     wide = [f"{what} {share:.0f}%" for share, what in spreads if share > SPREAD]
     if wide:
-        notes.append(f"- {len(wide)} of {len(spreads)} timings have a quartile range above {SPREAD}% of their median. The widest: "
+        notes.append(f"- In {len(wide)} of {len(spreads)} timings the IQR is above {SPREAD}% of the median. The widest: "
                      f"{', '.join(wide[:3])}.")
-    notes.append(f"- The load averages of the machine (1, 5, 15 minutes) were {file['load_start']} before mzarc's runs and "
+    notes.append(f"- The load of the machine (averages over 1, 5, and 15 minutes) was {file['load_start']} before mzarc's runs and "
                  f"{file['load_end']} after them.")
     return "\n\n".join([results, times, "\n".join(notes)])
 
@@ -150,7 +151,7 @@ def not_best(files, timed):
                        f"{listed(f['about'] for f in less)}.")
     for where, words in (("tools", ""), ("four", " with four threads")):
         for name, _, _ in TOOLS[2:]:
-            for key, verb in (("encode_rate", "compresses"), ("decode_rate", "restores")):
+            for key, verb in (("encode_rate", "compresses"), ("decode_rate", "decompresses")):
                 faster = [f[where][name][key] / f["tools"][EXACT][key] for f in timed if name in f[where]]
                 faster = [r for r in faster if r > CLOSE]
                 if faster:
@@ -161,7 +162,7 @@ def not_best(files, timed):
         pairs = [p for p in pairs if p[0] < p[1] - 0.5]
         if pairs:
             out.append(f"- **Memory:** `{name}` needs {span([p[0] for p in pairs], '{:.1f}')} MiB on {all_of(len(pairs), len(timed))} "
-                       f"timed files, mzarc {span([p[1] for p in pairs], '{:.1f}')} MiB.")
+                       f"timed files, mzarc exact {span([p[1] for p in pairs], '{:.1f}')} MiB.")
     return "\n".join(out or ["- Nowhere on these files."])
 
 
@@ -184,9 +185,6 @@ def values(files):
     peaks = [f for f in files if int(f["peaks"])]
     first, zstd = timed[0], [(f["four"]["zstd -3"], f["tools"]["zstd -3"], f["tools"][EXACT]) for f in timed]
 
-    def most(name):
-        return max(f["tools"][name]["memory"] for f in files if name in f["tools"])
-
     def text(f, kind, whole):
         return 100 * (whole - int(f[f"{kind}_array_bytes"])) / f["size"]
 
@@ -198,28 +196,30 @@ def values(files):
         "close": f"{100 * (CLOSE - 1):.0f}%",
         "ahead": all_of(len(ahead), len(files)),
         "gain_zlib": span([gain(f) for f in ahead if f["arrays"] == "zlib"], "{:.1f}%"),
+        "gain_middle": f"{sorted(gain(f) for f in files if f['arrays'] == 'zlib')[sum(f['arrays'] == 'zlib' for f in files) // 2]:.1f}%",
         "gain_plain": span([gain(f) for f in ahead if f["arrays"] == "plain"], "{:.1f}%"),
         "pace": pace(timed),
-        "memory": f"{most(EXACT):.1f}",
-        "largest": f"{max(f['size'] for f in files) / MIB:,.0f}",
+        "memory": f"{max(f['tools'][EXACT]['memory'] for f in timed):.1f}",
         "xz_compress": span(ratios(timed, "xz -6", EXACT, "encode_ms"), "{:.0f}"),
         "lossy_size": span([f["tools"][LOSSY]["percent"] for f in peaks], "{:.0f}%"),
         "lossy_compress": span(ratios(timed, LOSSY, EXACT, "encode_ms"), "{:.1f}"),
-        "lossy_restore": span(ratios(timed, LOSSY, EXACT, "decode_ms"), "{:.1f}"),
+        "lossy_decompress": span(ratios(timed, LOSSY, EXACT, "decode_ms"), "{:.1f}"),
         "other_ahead": all_of(len(others), len(files)),
         "other_gain": span([100 * r for r in others], "{:.1f}%"),
-        "other_restore": span(ratios(timed, OTHER, EXACT, "decode_ms"), "{:.0f}"),
-        "other_memory": f"{most(OTHER):,.0f}",
+        "other_decompress": span(ratios(timed, OTHER, EXACT, "decode_ms"), "{:.0f}"),
+        "other_memory": span([f["tools"][OTHER]["memory"] for f in timed if OTHER in f["tools"]], "{:,.0f}"),
         "every_number": "\n\n".join(f"<details>\n<summary>Every number on {f['label']}, with four threads too</summary>\n\n"
                                     f"{every_number(f)}\n\n</details>" for f in timed),
         "sizes": sizes(files),
-        "failures": "\n".join(f"- `{r['method']}` fails on {f['label']}: {r['note']}." for f in files for r in f["failed"]),
+        "failures": "\n".join(f"- `{plain(r)}` fails on {f['label']}: {r['note']}." for f in files for r in f["failed"]),
         "public": ", ".join(f"`{f['file']}` ({f['dataset']})" for f in files if f["dataset"] != "-"),
         "text_before": listed(f"{text(f, 'mzml', f['size']):.0f}% of {f['label']}" for f in timed),
         "text_after": listed(f"{text(f, 'exact', f['tools'][EXACT]['bytes']):.1f}%" for f in timed),
         "break_even": table(["Tool", *(f["label"] for f in timed)],
                             [[n, *(bits(break_even(f, n)) if n in f["tools"] else "fails" for f in timed)] for n in MAIN]),
-        "lossy_until": f"{span([lossy_until(f) * 8 / 1e6 for f in timed], '{:.0f}')} Mbit/s",
+        "lossy_from": bits(min(map(lossy_until, timed))),
+        "lossy_until": bits(max(map(lossy_until, timed))),
+        "four_itself": span([four["encode_rate"] / one["encode_rate"] for four, one, _ in zstd], "{:.1f}"),
         "four_faster": span([four["encode_rate"] / own["encode_rate"] for four, _, own in zstd], "{:.1f}"),
         "four_memory": span([four["memory"] for four, _, _ in zstd], "{:.0f}"),
         "one_memory": span([one["memory"] for _, one, _ in zstd], "{:.1f}"),
@@ -227,8 +227,8 @@ def values(files):
         "intensity_change": f"{100 * max(float(f['lossy_intensity_error']) for f in files):.4f}%",
         "not_best": not_best(files, timed),
         "runs": span([int(r["samples"]) for f in timed for r in f["methods"].values()], "{}"),
-        "unchecked": f"- One exception to right first: the archives of {listed(f'`{n}`' for n in GENERAL)} on the {count(len(unchecked))} "
-                     "files that are not timed were not restored." if unchecked else "",
+        "unchecked": f"- **Not checked:** the archives of {listed(f'`{n}`' for n in GENERAL)} on the {count(len(unchecked))} files that "
+                     "are not timed. Only their size was taken." if unchecked else "",
         "versions": versions(files),
     }
 

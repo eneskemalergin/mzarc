@@ -25,6 +25,11 @@ MAIN = ["mzarc exact", "mzarc lossy", "zstd -3", "gzip -6", "xz -6", "MScompress
 GENERAL = ["zstd -3", "gzip -6", "xz -6"]
 
 
+def count(n):
+    """A number in a sentence: in words up to nine."""
+    return "no one two three four five six seven eight nine".split()[n] if n < 10 else f"{n:,}"
+
+
 def table(path):
     with open(path, newline="") as f:
         return list(csv.DictReader(f, delimiter="\t"))
@@ -83,7 +88,7 @@ def gain(file):
 
 
 def transfer(file, name, speed):
-    """The time to compress a file, send it at `speed` bytes per second, and restore it, as a share of the
+    """The time to compress a file, send it at `speed` bytes per second, and decompress it, as a share of the
     time to send it as it is."""
     row = file["tools"][name]
     return (row["encode_ms"] / 1000 + row["decode_ms"] / 1000 + row["bytes"] / speed) / (file["size"] / speed)

@@ -2,18 +2,28 @@
 
 # Benchmarks
 
-mzarc beside the tools people use to shrink mzML files: the size of the archives on $files files from different instruments, and speed and memory on $timed of them. Everything is relative to the mzML file.
+How small, how fast, and with how much memory mzarc compresses mzML files, next to zstd, gzip, xz, and MScompress. The sizes are from $files files of different instruments, speed and memory from $timed of them.
 
-- **Size:** mzarc's exact archive is smaller than those of `zstd -3`, `gzip -6`, and `xz -6` on $ahead files: by $gain_zlib where the arrays of the mzML are in zlib already, as in most files, and by $gain_plain where they are not.
-- **Speed and memory:** it takes $pace, and at most $memory MiB on files of up to $largest MiB. `xz -6` takes $xz_compress times as long to compress.
-- **Lossy mode:** its archives are $lossy_size of the mzML. It takes $lossy_compress times as long to compress as the exact mode, and $lossy_restore times as long to restore.
-- **MScompress** gives back the same values, not the same bytes. Its archives are smaller than mzarc's exact ones on $other_ahead files, by $other_gain. It takes $other_restore times as long to restore, and up to $other_memory MiB of memory.
+What you get back after decompressing:
+
+- **mzarc exact, zstd, gzip, and xz:** the identical file.
+- **mzarc lossy:** the file with its m/z and intensity values rounded slightly, within [fixed limits](#what-the-lossy-mode-changes).
+- **MScompress:** a file with the same values, which is not identical to the original.
+
+## In short
+
+- **Size:** mzarc exact makes smaller archives than `zstd -3`, `gzip -6`, and `xz -6` on $ahead files. Compared with the best of the three they are $gain_zlib smaller (median $gain_middle) where the mzML stores its peaks with zlib, as most do, and $gain_plain where it stores them uncompressed.
+- **Speed and memory:** mzarc exact is $pace, and needs at most $memory MiB of memory. `xz -6` takes $xz_compress times as long to compress.
+- **Lossy mode:** the archives are $lossy_size of the mzML. Compressing takes $lossy_compress times as long as with mzarc exact, and decompressing $lossy_decompress times.
+- **MScompress:** the archives are smaller than those of mzarc exact on $other_ahead files, by $other_gain. Decompressing takes $other_decompress times as long, and it needs $other_memory MiB of memory.
 
 ## Size, speed, and memory
 
 $figure_overview
 
-Every tool runs on one thread. mzarc is measured for every version and the others only once, so the rows are of different days, and speeds within $close of each other count as equal.
+- Speed is in MiB of mzML per second. Memory is the peak while compressing or decompressing, whichever is higher.
+- `-3` and `-6` are the default compression levels of zstd, gzip, and xz.
+- mzarc is timed again for every version, the other tools are not, so their times are from an earlier day. The machine is the same, but its speed varies from day to day. Differences in speed below $close mean nothing.
 
 $every_number
 
@@ -21,12 +31,13 @@ $every_number
 
 $figure_files
 
-- Most mzML files keep their arrays in zlib. The exact mode has to give that zlib data back byte for byte, so it stores it as it is, and gains on the text and numbers around it. Where a file has no zlib, it compresses the arrays too.
-- MScompress undoes the zlib and later makes its own, so its archive can be smaller, and the restored file has other bytes.
-- The lossy mode gains nothing on a file without peaks, or with peaks that need no rounding.
+- **Peaks stored with zlib:** an exact archive has to give back the identical file, so it keeps the zlib data. It only drops the Base64 encoding, which makes up a quarter of that data in an mzML. The rest of what it saves is XML text.
+- **Peaks stored uncompressed:** here mzarc exact compresses the peaks too, so it saves much more.
+- **MScompress** unpacks the zlib data and makes new zlib data when it decompresses. That can make its archive smaller, and it is why its file is not identical.
+- **The lossy mode** saves nothing more on a file without peaks, or with peaks that need no rounding.
 
 <details>
-<summary>The sizes, and where the files are from</summary>
+<summary>All sizes, and where the files are from</summary>
 
 $sizes
 
@@ -36,75 +47,72 @@ $failures
 
 </details>
 
-## Where the bytes are
+## What takes the space
 
 $figure_parts
 
-Text and numbers are $text_before. In the exact archives they take $text_after of the mzML. The rest is arrays, and how far an archive can shrink depends on them.
+The XML text is $text_before. In the exact archives it takes $text_after of the size of the mzML. The rest is peak data, and that decides how small an archive can get. The last file stores its peaks uncompressed, so mzarc exact can shrink those too.
 
-## When compressing pays
+## When compressing saves time
 
 $figure_network
 
-Compressing, sending, and restoring one after the other takes less time than sending the mzML as it is, as long as the connection is slower than this:
+Compressing a file, sending it, and decompressing it is faster than sending the mzML as it is on every connection slower than this:
 
 $break_even
 
-Which of mzarc's modes is quicker depends on the connection too: up to $lossy_until the lossy one, because it sends less, and above that the exact one, because it works faster.
+The two lines of mzarc cross between $lossy_from and $lossy_until, depending on the file. On slower connections mzarc lossy takes less time in total, because it sends less. On faster ones mzarc exact does, because it computes less.
 
 ## What four threads change
 
 $figure_threads
 
-mzarc uses one thread. With four, `zstd -3` compresses $four_faster times as fast as mzarc, and needs $four_memory MiB instead of $one_memory. It restores on one thread, whatever it is told.
+mzarc uses one thread. `zstd -3` compresses $four_itself times as fast with four threads as with one. That is $four_faster times as fast as mzarc exact, for $four_memory MiB of memory instead of $one_memory. zstd always decompresses on one thread.
 
 ## What the lossy mode changes
 
-Every peak of these files was compared with the original. The limits are those of the format ([how it works](../README.md#how-it-works)):
+Every value in the $files files was compared with the original:
 
-- **m/z:** at most 0.000001 Da, which is 0.002 ppm at m/z 500. The largest change found is $mz_change Da.
-- **Intensity:** at most 1/4096 of its value, or 0.0244%. The largest change found is $intensity_change.
-- **Everything else:** nothing. Metadata, chromatograms, other arrays, and the XML text stay as they are.
+- **m/z** changes by at most 0.000001 Da, which is 0.002 ppm at m/z 500. The largest change found is $mz_change Da.
+- **Intensity** changes by at most 0.0244% of its value (1/4096). The largest change found is $intensity_change.
+- **Nothing else changes:** metadata, chromatograms, and other arrays come back as they were. Only the array lengths, the index, and the checksum of the mzML are made to fit.
 
-## Where mzarc is not best
+## Where other tools are better
 
-Against the exact mode, on one thread unless it says otherwise:
+Compared with mzarc exact, on one thread unless it says otherwise:
 
 $not_best
 
-## How the numbers are taken
+## How it is measured
 
-- **Right first.** An archive is restored and checked before its size or time counts. `cmp` compares the bytes. For MScompress and the lossy mode, [`validation/compare.zig`](../validation/compare.zig) compares every array of the restored file with the original. A tool that fails is named, with what went wrong.
-- **Medians.** Each command runs once without timing and then $runs times, each time into a file that does not exist yet. [zebrac](https://github.com/eneskemalergin/zebrac) starts it without a shell, and measures time and peak memory. The input is in the page cache.
-- **Steady.** Runs whose quartile range is above a tenth of their median are made again, at most twice, and the steadiest ones count.
-- **Once for the others.** The rows of the other tools are kept, because neither they nor the files change. The machine is the same, but its speed on a day is not, so speeds within $close of each other count as equal.
-- **The program people get.** mzarc is the stripped release build for any CPU of its kind. The other tools are those of the Linux distribution, and MScompress is built from its source.
+- **Checks.** An archive counts only after it was decompressed and compared with the original: byte by byte with `cmp`, or value by value with [`validation/compare.zig`](../validation/compare.zig) for MScompress and mzarc lossy. If a tool fails, the page says so and why.
+$unchecked
+- **Timing.** Each command runs once without being timed, so that the file is in memory, and then $runs times. The median counts. If the middle half of the times spreads over more than 10% of the median, all runs are repeated, at most twice, and the steadiest set counts. [zebrac](https://github.com/eneskemalergin/zebrac) measures time and peak memory.
+- **Programs.** mzarc is the release build. zstd, gzip, xz, and pigz are the packages of the Linux distribution, and MScompress is built from source.
 
 ## Limits
 
-- One machine, with other programs running on it. Read the times beside each other, not as what another machine takes.
-- Only $timed files are timed.
-$unchecked
-- mzarc's lossy mode has no other lossy tool beside it here. MS-Numpress works inside an mzML, on single arrays.
+- It is one machine, with other programs running on it. Compare the tools with each other, not with times from elsewhere.
+- Speed and memory are from $timed files only.
+- No other lossy tool is compared with mzarc lossy yet.
 
 ## Run it
 
 ```bash
-bash bench/setup.sh              # the Python environment of this page
+bash bench/setup.sh              # the Python environment for the figures
 bash tools/build_mscompress.sh   # MScompress
-bash bench/run.sh                # every file, and then this page
-bash bench/run.sh FILE.mzML      # one file of your own
-bash bench/run.sh --check        # the harness itself
+bash bench/run.sh                # all files, then this page
+bash bench/run.sh FILE.mzML      # one file of your own, with a report below tmp/bench/runs/
+bash bench/run.sh --check        # tests the benchmark itself
 ```
 
-- `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds each file of [inputs.tsv](inputs.tsv) by its size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
-- It measures mzarc and uses the rows of the other tools again, which takes a few minutes. `--peers` measures those anew, which takes about an hour.
-- [results/rows.tsv](results/rows.tsv) has every measured number, one row for each method on each file, and [results/files.tsv](results/files.tsv) what is in each file and how its run went.
-- [report.py](report.py) makes this page and its figures from them. The words are in [page.md](page.md), with a name where a number goes.
-- One file of your own gets a report below `tmp/bench/runs/`, and changes nothing here.
+- `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds the files of [inputs.tsv](inputs.tsv) by their size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
+- It times mzarc and takes the results of the other tools from the last run, which makes it a matter of minutes. `--peers` times those again too, which takes about an hour.
+- Between two releases, `--version` names the version that the build is for, as in `--version 0.6.0`.
+- [results/rows.tsv](results/rows.tsv) has every number, one row for each tool and file. [results/files.tsv](results/files.tsv) says what is in each file and how its run went. [report.py](report.py) makes this page from them, with the words of [page.md](page.md).
 
 ## Versions
 
 $versions
-- mzarc is built from commit `$commit` with Zig $zig and zmz $zmz.
+- mzarc is built from commit `$commit` with Zig $zig and zmz $zmz, the library that reads mzML for the lossy mode.
 - $cpu, $host, frequency governor $governor, `$zebrac`

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measures mzarc and the tools people use to shrink mzML files.
 #
-#   bench/run.sh [--peers]                           every file of bench/inputs.tsv
+#   bench/run.sh [--peers] [--version N]             every file of bench/inputs.tsv
 #   bench/run.sh [--peers] [--samples N] FILE.mzML   one file of your own
 #   bench/run.sh --check                             the harness itself, and whether the page fits the rows
 #
@@ -13,6 +13,9 @@
 # mzarc is measured every time. The rows of the other tools are used again, because neither they nor the
 # files change. Each is kept below tmp/bench/cache as soon as it is measured, so a run that is stopped
 # loses none, and in bench/results once a run is complete. --peers measures them anew.
+#
+# The page names a version of mzarc and not a commit. Between two releases, --version says which one the
+# build is for. bench/results/files.tsv has the commit.
 
 set -euo pipefail
 
@@ -37,6 +40,7 @@ threads=4
 at_once=4
 
 samples=""
+target=""
 output=""
 input=""
 peers=false
@@ -44,6 +48,7 @@ check=false
 while (($#)); do
     case "$1" in
         --samples) samples=${2:?missing number after --samples}; shift ;;
+        --version) target=${2:?missing number after --version}; shift ;;
         --output) output=${2:?missing directory after --output}; shift ;;
         --peers) peers=true ;;
         --check) check=true ;;
@@ -82,7 +87,7 @@ if $check; then
     run() { MZARC_BENCH_CACHE="$scratch/$2" bash "${BASH_SOURCE[0]}" --samples 1 --output "$scratch/$1" "$tiny" >"$scratch/log" 2>&1 || { cat "$scratch/log" >&2; die "the run '$1' failed"; }; }
     holds() { local text; for text in "${@:2}"; do grep -qF -- "$text" "$scratch/$1/report.md" || die "the report of '$1' lacks: $text"; done; }
     run complete cache
-    holds complete 'too small' '| mzarc exact ' '| mzarc lossy ' '| xz -6 -T4 [P] ' '| MScompress -t4 [P] '
+    holds complete 'too small' '| mzarc exact ' '| mzarc lossy ' '| xz -6 -T4 ' '| MScompress -t4 '
     echo 'PASS a complete run'
     run again cache
     diff <(grep -v $'\tmzarc ' "$scratch/complete/rows.tsv") <(grep -v $'\tmzarc ' "$scratch/again/rows.tsv") >&2 || die 'the rows of the other tools are not used again'
@@ -100,7 +105,7 @@ esac
 FAKE
     chmod +x "$scratch/fake/mscompress"
     MZARC_BENCH_MSCOMPRESS="$scratch/fake/mscompress" run failing other-cache
-    holds failing '`MScompress -t1` is not measured: its restored file does not parse' '`MScompress -t4 [P]` is not measured: its restored file differs: '
+    holds failing '`MScompress -t1` is not measured: its restored file does not parse' '`MScompress -t4` is not measured: its restored file differs: '
     echo 'PASS a run with a tool that fails'
     "$python" -I "$root/bench/report.py" --check
     echo 'PASS the page fits the rows'
@@ -123,6 +128,8 @@ if git rev-parse -q --verify "refs/tags/v$number" >/dev/null; then
     number=$(git describe --tags --match "v$number" "$commit" | sed 's/^v//')
 fi
 git diff --quiet HEAD -- src build.zig || number+=-dirty
+number=${target:-$number}
+[[ -n "$input" || "$number" =~ ^[0-9.]+$ ]] || die "mzarc has changed since its last release; name the version it is for, as in --version 0.6.0"
 
 # COMMAND : the name and version of a tool.
 version() {

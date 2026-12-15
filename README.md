@@ -81,7 +81,7 @@ The release build is a stripped program of 0.7 MB for the baseline CPU of the ho
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="bench/figures/1-overview-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="bench/figures/1-overview-light.png">
-      <img src="bench/figures/1-overview-light.png" alt="Bars of archive size, compressing speed, restoring speed, and peak memory for mzarc's two modes, zstd, gzip, xz, and MScompress, on three files" width="100%">
+      <img src="bench/figures/1-overview-light.png" alt="Bars of archive size, speed of compressing and decompressing, and peak memory for mzarc exact, mzarc lossy, zstd, gzip, xz, and MScompress, on three mzML files" width="100%">
     </picture>
   </a>
 </p>

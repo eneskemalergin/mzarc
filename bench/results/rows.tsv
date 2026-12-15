@@ -1,6 +1,6 @@
 input	kind	method	threads	version	measured	samples	archive_bytes	encode_ms	encode_iqr_ms	encode_mean_ms	encode_sd_ms	encode_rss_mib	encode_instructions	decode_ms	decode_iqr_ms	decode_mean_ms	decode_sd_ms	decode_rss_mib	decode_instructions	note
-15HCD	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	15	23765688	179.758622	6.299075	187.546879	20.921346	5.27734375	1671290788	69.678063	3.020087	69.839495	2.210555	3.02734375	386161287	
-15HCD	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	15	13059496	630.001717	19.139428	642.714687	27.156436	10.77734375	6006291452	420.711529	9.030271	422.65494	8.559402	12.77734375	3619363819	
+15HCD	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	15	23765688	179.758622	6.299075	187.546879	20.921346	5.27734375	1671290788	69.678063	3.020087	69.839495	2.210555	3.02734375	386161287	
+15HCD	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	15	13059496	630.001717	19.139428	642.714687	27.156436	10.77734375	6006291452	420.711529	9.030271	422.65494	8.559402	12.77734375	3619363819	
 15HCD	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-04	5	24773401	227.248806	0.963804	227.1731	0.508836	5.33984375	1634641009	80.497421	0.396062	80.503296	0.190589	4.640625	466516952	
 15HCD	exact	gzip -6	1 / 1	gzip 1.14	2026-12-04	5	25465391	1282.540087	13.35937	1282.676736	7.380602	1.8203125	6598185830	177.821866	2.31183	178.164031	1.00587	1.640625	1346618293	
 15HCD	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-04	5	24527740	14312.230804	716.017714	14445.530997	325.622887	94.84765625	63268163125	909.171037	21.602516	916.305501	10.771123	10.08984375	7023316209	
@@ -10,8 +10,8 @@ input	kind	method	threads	version	measured	samples	archive_bytes	encode_ms	encod
 15HCD	exact	pigz -6 -p4 [P]	4 / 4	pigz 2.8	2026-12-04	5	25247634	185.5242	7.155282	185.796587	3.434959	4.66015625	5020421604	159.345143	21.244305	160.458338	9.323909	2.171875	749111270	
 15HCD	exact	xz -6 -T4 [P]	4 / 4	xz 5.8.2	2026-12-04	5	24536980	5498.477887	109.831232	5444.49043	129.472024	427.09765625	62473982088	374.590326	3.558096	375.44438	2.437013	116.796875	7058571015	
 15HCD	values	MScompress -t4 [P]	4 / 4	MScompress 1.0.16	2026-12-04	5	22670580	356.201764	6.42692	353.837513	4.378436	272.40625	5658845512	2020.796259	30.421176	2022.754828	12.764173	214.96875	36626630959	
-KOR2491	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	15	55567692	165.269161	7.706263	173.848262	30.452061	3.27734375	1540138177	104.389508	7.970225	105.317066	6.378149	2.52734375	523862516	
-KOR2491	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	15	27252136	1349.049336	68.742087	1364.413882	54.691584	4.52734375	11785602845	923.871162	75.246874	936.646435	66.767283	3.52734375	9402390206	
+KOR2491	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	15	55567692	165.269161	7.706263	173.848262	30.452061	3.27734375	1540138177	104.389508	7.970225	105.317066	6.378149	2.52734375	523862516	
+KOR2491	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	15	27252136	1349.049336	68.742087	1364.413882	54.691584	4.52734375	11785602845	923.871162	75.246874	936.646435	66.767283	3.52734375	9402390206	
 KOR2491	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-04	5	56739594	187.392611	8.293481	189.594644	3.752435	5.1484375	1581205382	114.72055	1.810198	115.260181	0.968819	4.61328125	796384303	
 KOR2491	exact	gzip -6	1 / 1	gzip 1.14	2026-12-04	5	57522495	3121.972571	43.866158	3134.105175	20.627219	1.87890625	13812026134	344.815723	9.600308	347.35204	4.737807	1.65234375	2888986234	
 KOR2491	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-04	5	56349628	33215.071689	423.791466	33293.162097	196.701298	94.91015625	93701744369	1951.112994	151.605493	1987.660709	77.286872	10.15625	14032191639	
@@ -21,8 +21,8 @@ KOR2491	exact	pigz -6 -p1	1 / 1	pigz 2.8	2026-12-04	5	57189995	1421.293611	7.467
 KOR2491	exact	pigz -6 -p4 [P]	4 / 4	pigz 2.8	2026-12-04	5	57189996	382.765701	9.767789	383.623956	4.258101	5.15625	10069349878	281.148437	19.155275	285.085154	8.770442	2.171875	1586210134	
 KOR2491	exact	xz -6 -T4 [P]	4 / 4	xz 5.8.2	2026-12-04	5	56291668	11458.626128	346.433051	11484.086789	172.297207	448.33984375	91925958290	704.711432	20.433831	706.511956	12.159745	153.12890625	14649796436	
 KOR2491	values	MScompress -t4 [P]	4 / 4	MScompress 1.0.16	2026-12-04	5	52450421	717.584595	8.326922	715.954669	6.231219	406.734375	15515001078	5951.986751	27.814008	5944.895954	14.755439	429.11328125	140382296380	
-crosslink	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	9	278239743	719.095539	97.984881	739.576316	88.368041	4.27734375	5475898439	413.958361	20.164194	762.345637	952.464642	2.77734375	1560816238	
-crosslink	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	9	66721416	3400.582939	85.343721	3396.297986	54.718139	5.19921875	31544497958	2421.066953	210.872087	2900.67001	1386.606786	4.52734375	24015477816	
+crosslink	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	9	278239743	719.095539	97.984881	739.576316	88.368041	4.27734375	5475898439	413.958361	20.164194	762.345637	952.464642	2.77734375	1560816238	
+crosslink	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	9	66721416	3400.582939	85.343721	3396.297986	54.718139	5.19921875	31544497958	2421.066953	210.872087	2900.67001	1386.606786	4.52734375	24015477816	
 crosslink	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-04	3	279984593	794.97133	6.01443	794.078705	3.104984	5.1484375	6939933145	589.088087	8.260161	586.954777	4.52447	4.4453125	4230638231	
 crosslink	exact	gzip -6	1 / 1	gzip 1.14	2026-12-04	3	283083235	14673.287	134.014576	14705.379429	72.542537	1.828125	67485274342	1512.418974	11.492338	1512.254133	5.747942	1.62109375	13847014903	
 crosslink	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-04	3	283682168	152271.065295	4820.990975	152336.167191	2411.154742	94.90625	452191294939	10006.586209	137.794144	10013.872505	69.185433	10.08203125	80098198768	
@@ -32,98 +32,98 @@ crosslink	exact	pigz -6 -p1	1 / 1	pigz 2.8	2026-12-04	3	281791953	6880.058621	35
 crosslink	exact	pigz -6 -p4 [P]	4 / 4	pigz 2.8	2026-12-04	3	281791959	1815.479661	32.19399	1822.08585	17.083458	5.15234375	49545098784	1358.77443	32.216109	1361.952183	16.341451	2.16015625	7585733209	
 crosslink	exact	xz -6 -T4 [P]	4 / 4	xz 5.8.2	2026-12-04	3	283683956	38586.772253	1249.717549	38800.698611	651.745236	592.60546875	441621822299	2608.55384	6.321411	2608.092258	3.185883	262.05078125	80573403866	
 crosslink	values	MScompress -t4 [P]	4 / 4	MScompress 1.0.16	2026-12-04	3	290049204	2226.291067	47.850525	2236.730235	25.576363	773.4609375	39495062200	13104.053397	167.977719	13139.087619	89.301042	1379.359375	234404454894	
-qtrap-mrm	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	178111					3.02734375						2.02734375		
-qtrap-mrm	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	176795					3.52734375						2.52734375		
+qtrap-mrm	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	178111					3.02734375						2.02734375		
+qtrap-mrm	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	176795					3.52734375						2.52734375		
 qtrap-mrm	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	260702													
 qtrap-mrm	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	313978													
 qtrap-mrm	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	194128													
 qtrap-mrm	failed	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0														it ended with an error
-agilent-gc	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	3343417					2.77734375						2.02734375		
-agilent-gc	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	1387728					3.02734375						2.52734375		
+agilent-gc	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	3343417					2.77734375						2.02734375		
+agilent-gc	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	1387728					3.02734375						2.52734375		
 agilent-gc	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	3466927													
 agilent-gc	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	3571726													
 agilent-gc	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	3444736													
 agilent-gc	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	2594026					61.48828125						50.2265625		
-fusion-prm	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	4053088					2.77734375						2.02734375		
-fusion-prm	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	1938283					3.27734375						2.77734375		
+fusion-prm	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	4053088					2.77734375						2.02734375		
+fusion-prm	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	1938283					3.27734375						2.77734375		
 fusion-prm	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	4177341													
 fusion-prm	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	4346137													
 fusion-prm	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	4165884													
 fusion-prm	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	3844392					56.296875						52.41015625		
-orbitrap-tmt	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	3245861					2.52734375						1.77734375		
-orbitrap-tmt	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	2461947					2.77734375						2.52734375		
+orbitrap-tmt	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	3245861					2.52734375						1.77734375		
+orbitrap-tmt	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	2461947					2.77734375						2.52734375		
 orbitrap-tmt	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	5579395													
 orbitrap-tmt	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	6579468													
 orbitrap-tmt	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	4697148													
 orbitrap-tmt	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	5570139					48.38671875						48.125		
-iontrap-ms2	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	5423377					2.52734375						2.02734375		
-iontrap-ms2	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	4082708					3.02734375						2.77734375		
+iontrap-ms2	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	5423377					2.52734375						2.02734375		
+iontrap-ms2	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	4082708					3.02734375						2.77734375		
 iontrap-ms2	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	8373723													
 iontrap-ms2	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	9175950													
 iontrap-ms2	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	7716096													
 iontrap-ms2	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	8359517					79.6015625						78.515625		
-tripletof	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	25954946					3.02734375						2.27734375		
-tripletof	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	10360630					3.27734375						2.77734375		
+tripletof	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	25954946					3.02734375						2.27734375		
+tripletof	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	10360630					3.27734375						2.77734375		
 tripletof	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	26199662													
 tripletof	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	26775478													
 tripletof	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	26439840													
 tripletof	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	26380559					92.80859375						144.84765625		
-shimadzu-gc	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	2085050					2.52734375						1.77734375		
-shimadzu-gc	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	2078591					2.77734375						2.52734375		
+shimadzu-gc	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	2085050					2.52734375						1.77734375		
+shimadzu-gc	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	2078591					2.77734375						2.52734375		
 shimadzu-gc	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	4419639													
 shimadzu-gc	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	4983905													
 shimadzu-gc	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	2627216													
 shimadzu-gc	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	3927537					67.75390625						86.46875		
-waters-uv	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	19180846					3.52734375						2.02734375		
-waters-uv	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	10208228					4.27734375						3.02734375		
+waters-uv	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	19180846					3.52734375						2.02734375		
+waters-uv	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	10208228					4.27734375						3.02734375		
 waters-uv	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	19894688													
 waters-uv	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	20970991													
 waters-uv	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	19846504													
 waters-uv	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	17753135					429.44921875						399.76953125		
-ms1-only	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	77926762					3.52734375						2.27734375		
-ms1-only	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	35220658					3.52734375						2.77734375		
+ms1-only	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	77926762					3.52734375						2.27734375		
+ms1-only	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	35220658					3.52734375						2.77734375		
 ms1-only	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	78585678													
 ms1-only	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	79543672													
 ms1-only	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	79396472													
 ms1-only	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	78583981					288.33203125						287.43359375		
-waters-ms1-ms2	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	113317163					3.52734375						2.52734375		
-waters-ms1-ms2	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	59840030					4.02734375						3.02734375		
+waters-ms1-ms2	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	113317163					3.52734375						2.52734375		
+waters-ms1-ms2	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	59840030					4.02734375						3.02734375		
 waters-ms1-ms2	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	113968535													
 waters-ms1-ms2	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	115853248													
 waters-ms1-ms2	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	115080672													
 waters-ms1-ms2	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	114171744					351.14453125						532.09765625		
-velos	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	147423544					3.77734375						2.52734375		
-velos	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	32330081					4.02734375						3.77734375		
+velos	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	147423544					3.77734375						2.52734375		
+velos	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	32330081					4.02734375						3.77734375		
 velos	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	148265322													
 velos	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	150176098													
 velos	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	150272744													
 velos	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	169847123					378.22265625						539.5859375		
-timstof-ms2	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	42096663					2.77734375						1.77734375		
-timstof-ms2	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	25108310					3.52734375						2.52734375		
+timstof-ms2	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	42096663					2.77734375						1.77734375		
+timstof-ms2	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	25108310					3.52734375						2.52734375		
 timstof-ms2	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	47816517													
 timstof-ms2	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	49593924													
 timstof-ms2	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	45499256													
 timstof-ms2	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	44070802					808.3828125						468.84765625		
-lumos-dda	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	128196440					4.02734375						2.52734375		
-lumos-dda	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	72287337					5.02734375						4.02734375		
+lumos-dda	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	128196440					4.02734375						2.52734375		
+lumos-dda	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	72287337					5.02734375						4.02734375		
 lumos-dda	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	131699129													
 lumos-dda	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	135131905													
 lumos-dda	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	131479816													
 lumos-dda	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	124744336					919.2890625						628.50390625		
-zenotof	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	93751255					5.27734375						2.77734375		
-zenotof	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	38677048					25.02734375						29.52734375		
+zenotof	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	93751255					5.27734375						2.77734375		
+zenotof	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	38677048					25.02734375						29.52734375		
 zenotof	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	98236445													
 zenotof	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	101780307													
 zenotof	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	96384756													
 zenotof	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	96343358					1192.79296875						546.15234375		
-timstof-ms1	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	303889338					3.27734375						2.27734375		
-timstof-ms1	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	166834397					3.77734375						3.27734375		
+timstof-ms1	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	303889338					3.27734375						2.27734375		
+timstof-ms1	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	166834397					3.77734375						3.27734375		
 timstof-ms1	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	305804762													
 timstof-ms1	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	308197516													
 timstof-ms1	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	308094004													
 timstof-ms1	values	MScompress -t1	1 / 1	MScompress 1.0.16	2026-12-23	0	305815376					1075.1484375						1077.04296875		
-exploris-dia	exact	mzarc exact	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	219070565					4.02734375						2.02734375		
-exploris-dia	lossy	mzarc lossy	1 / 1	mzarc 0.5.0-13-gafdad68	2026-12-23	0	122863634					6.52734375						5.52734375		
+exploris-dia	exact	mzarc exact	1 / 1	mzarc 0.6.0	2026-12-23	0	219070565					4.02734375						2.02734375		
+exploris-dia	lossy	mzarc lossy	1 / 1	mzarc 0.6.0	2026-12-23	0	122863634					6.52734375						5.52734375		
 exploris-dia	exact	zstd -3 --single-thread	1 / 1	zstd 1.6.0	2026-12-03	0	224549889													
 exploris-dia	exact	gzip -6	1 / 1	gzip 1.14	2026-12-03	0	231539630													
 exploris-dia	exact	xz -6 -T1	1 / 1	xz 5.8.2	2026-12-03	0	224252904													
