@@ -14,6 +14,10 @@ Three changes need action:
 - **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two Dump V1 files. mzDiff compares the mzML files themselves and shows what differs.
 - **Adapt scripts that read what the commands print.** All three commands print `mode`, `archive bytes`, and `document bytes` now. `encode` called the last line `source bytes`, and `decode` called it `output bytes`. The first line of both, with the names of the two files, is gone. So are `file`, `kind`, `codec`, and `stream bytes` in the text of `inspect`. Its JSON still has `file`, but not the other three.
 
+### Added
+
+- **Version** (`mzarc --version`): the program says which version it is.
+
 ### Changed
 
 - **Lossy archives** (`encode --lossy`):

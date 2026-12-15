@@ -8,6 +8,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mzarc=$(realpath "${1:-zig-out/bin/mzarc}")
 small=$PWD/tests/data/small.mzML
+version=$(awk -F'"' '/^ *\.version = / { print $2; exit }' build.zig.zon)
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/mzarc-smoke.XXXXXX")
 trap 'rm -f -- "${scratch:?}"/*; rmdir -- "$scratch"' EXIT
 cd "$scratch"
@@ -36,6 +37,7 @@ same() {
 
 expect 'help' 0 'mzarc encode <input.mzML>' "$mzarc" --help
 expect 'help on a command' 0 'mzarc encode <input.mzML>' "$mzarc" encode --help
+expect 'version' 0 "mzarc $version" "$mzarc" --version
 expect 'no command' 1 'Usage:' "$mzarc"
 expect 'unknown command' 1 'error: unknown command dump' "$mzarc" dump "$small"
 

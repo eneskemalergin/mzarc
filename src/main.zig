@@ -6,12 +6,14 @@
 
 const std = @import("std");
 const archive = @import("archive");
+const package = @import("package");
 
 const USAGE =
     \\Usage:
     \\  mzarc encode <input.mzML> -o <output.mzarc> [--lossy]
     \\  mzarc decode <input.mzarc> -o <output.mzML>
     \\  mzarc inspect <input.mzarc> [--json]
+    \\  mzarc --version
     \\
 ;
 
@@ -34,6 +36,11 @@ pub fn main(init: std.process.Init) !u8 {
         try out.flush();
         return 0;
     };
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
+        try out.print("mzarc {s}\n", .{package.version});
+        try out.flush();
+        return 0;
+    }
     const command = if (args.len < 2) null else std.meta.stringToEnum(Command, args[1]);
     if (command == null) {
         if (args.len > 1) std.debug.print("error: unknown command {s}\n", .{args[1]});

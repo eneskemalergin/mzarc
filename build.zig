@@ -33,6 +33,8 @@ pub fn build(b: *std.Build) void {
 
     // --- The command ---
 
+    const package = b.addOptions();
+    package.addOption([]const u8, "version", @import("build.zig.zon").version);
     const mzarc = b.addExecutable(.{
         .name = "mzarc",
         .root_module = b.createModule(.{
@@ -42,7 +44,7 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
             .strip = release,
             .omit_frame_pointer = false,
-            .imports = &.{.{ .name = "archive", .module = archive }},
+            .imports = &.{ .{ .name = "archive", .module = archive }, .{ .name = "package", .module = package.createModule() } },
         }),
     });
     b.installArtifact(mzarc);
