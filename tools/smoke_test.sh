@@ -35,8 +35,9 @@ same() {
 }
 
 expect 'help' 0 'mzarc encode <input.mzML>' "$mzarc" --help
+expect 'help on a command' 0 'mzarc encode <input.mzML>' "$mzarc" encode --help
 expect 'no command' 1 'Usage:' "$mzarc"
-expect 'unknown command' 1 'Usage:' "$mzarc" dump "$small"
+expect 'unknown command' 1 'error: unknown command dump' "$mzarc" dump "$small"
 
 expect 'exact encode' 0 'mode: exact' "$mzarc" encode "$small" -o small.mzarc
 expect 'exact inspect' 0 "document bytes: $(wc -c <"$small" | tr -d ' ')" "$mzarc" inspect small.mzarc
@@ -56,16 +57,31 @@ expect 'repeated output' 1 '-o is given more than once' "$mzarc" encode "$small"
 expect 'unknown option' 1 'unexpected argument --lossyy' "$mzarc" encode "$small" -o refused --lossyy
 expect 'option of another command' 1 'unexpected argument --json' "$mzarc" encode "$small" -o refused --json
 expect 'second input' 1 "unexpected argument $small" "$mzarc" encode "$small" "$small" -o refused
-expect 'missing file' 1 'error: missing.mzML: FileNotFound' "$mzarc" encode missing.mzML -o refused
+expect 'missing file' 1 'error: missing.mzML: no such file (FileNotFound)' "$mzarc" encode missing.mzML -o refused
+expect 'missing folder' 1 'error: missing/a: its folder does not exist (FileNotFound)' "$mzarc" decode small.mzarc -o missing/a
 expect 'malformed mzML' 1 'xml_rule=' "$mzarc" encode small.mzarc -o refused --lossy
 head -c 1000 small.mzarc >cut.mzarc
-expect 'damaged archive' 1 'error: cut.mzarc: DamagedArchive' "$mzarc" decode cut.mzarc -o refused
+expect 'damaged archive' 1 'error: cut.mzarc: the archive is damaged or cut off (DamagedArchive)' "$mzarc" decode cut.mzarc -o refused
 [[ ! -e refused ]] || fail 'a command that failed wrote its output'
 ln -s small.mzML link.mzML
 for output in small.mzML ./small.mzML link.mzML; do
     expect "output is the input: $output" 1 'OutputIsInput' "$mzarc" encode small.mzML -o "$output"
 done
 same 'a refused output is unchanged' "$small" small.mzML
+
+# A command that is ended by a signal deletes what it has written. The pipe keeps it waiting for more.
+mkfifo pipe
+exec 3<>pipe
+files=$(ls | wc -l)
+"$mzarc" encode pipe -o small.mzarc 2>err &
+for ((tries = 0; tries < 200 && $(ls | wc -l) == files; tries++)); do sleep 0.05; done
+(($(ls | wc -l) == files + 1)) || fail 'an interrupted encode did not start its output'
+kill -TERM $!
+got=0
+wait $! || got=$?
+exec 3>&-
+((got == 143 && $(ls | wc -l) == files)) || fail "an interrupted encode: exit status $got, files: $(ls | tr '\n' ' ')"
+same 'an interrupted encode leaves only the old output' small.mzarc piped.mzarc
 
 # Every command works in 24 MiB of address space on a file larger than that. Only Linux keeps the limit.
 if [[ $(uname -s) != Linux ]]; then

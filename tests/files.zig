@@ -35,7 +35,8 @@ pub const Files = struct {
     }
 
     pub fn decode(self: *Files, from: []const u8, to: []const u8) !archive.Sizes {
-        return archive.decode(allocator, io, self.path(0, from), self.path(1, to));
+        var report: archive.Report = .{};
+        return archive.decode(allocator, io, self.path(0, from), self.path(1, to), &report);
     }
 
     pub fn inspect(self: *Files, name: []const u8) !archive.Sizes {

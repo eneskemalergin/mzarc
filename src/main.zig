@@ -1,7 +1,8 @@
 //! The `mzarc` command: its arguments, what it prints, and its exit status.
 //!
 //! An argument that the command does not know, or gets twice, is refused, so that a slip never
-//! changes the output silently. So is an output that is the input.
+//! changes the output silently. So is an output that is the input. A command that is interrupted
+//! deletes what it has written, unless its caller had it ignore the signal.
 
 const std = @import("std");
 const archive = @import("archive");
@@ -28,25 +29,49 @@ pub fn main(init: std.process.Init) !u8 {
     var buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const out = &stdout.interface;
-    if (args.len == 2 and (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))) {
+    for (args) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
         try out.writeAll(USAGE);
         try out.flush();
         return 0;
-    }
+    };
     const command = if (args.len < 2) null else std.meta.stringToEnum(Command, args[1]);
     if (command == null) {
+        if (args.len > 1) std.debug.print("error: unknown command {s}\n", .{args[1]});
         std.debug.print(USAGE, .{});
         return 1;
     }
     var options: Options = .{};
     if (!parse(command.?, args[2..], &options)) return 1;
+    handleSignals();
     var report: archive.Report = .{};
     run(init.gpa, init.io, command.?, options, &report, out) catch |err| {
-        if (report.failure) |failure| std.debug.print("{s}: {f}\n", .{ options.input.?, failure });
-        std.debug.print("error: {s}: {t}\n", .{ options.input.?, err });
+        const path = if (report.in_output) options.output.? else options.input.?;
+        if (report.failure) |failure| std.debug.print("{s}: {f}\n", .{ path, failure });
+        if (explain(err, report.in_output)) |words|
+            std.debug.print("error: {s}: {s} ({t})\n", .{ path, words, err })
+        else
+            std.debug.print("error: {s}: {t}\n", .{ path, err });
         return 1;
     };
     return 0;
+}
+
+fn handleSignals() void {
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = endBySignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESETHAND,
+    };
+    for ([_]std.posix.SIG{ .HUP, .INT, .TERM, .XFSZ }) |signal| {
+        var before: std.posix.Sigaction = undefined;
+        std.posix.sigaction(signal, &action, &before);
+        if (before.handler.handler == std.posix.SIG.IGN) std.posix.sigaction(signal, &before, null);
+    }
+}
+
+fn endBySignal(signal: std.posix.SIG) callconv(.c) void {
+    archive.deleteUnfinished();
+    std.posix.raise(signal) catch {};
 }
 
 fn parse(command: Command, args: []const [:0]const u8, options: *Options) bool {
@@ -71,6 +96,23 @@ fn parse(command: Command, args: []const [:0]const u8, options: *Options) bool {
     return true;
 }
 
+fn explain(err: anyerror, in_output: bool) ?[]const u8 {
+    return switch (err) {
+        error.FileNotFound, error.NotDir => if (in_output) "its folder does not exist" else "no such file",
+        error.AccessDenied, error.PermissionDenied => "permission denied",
+        error.IsDir => "it is a folder",
+        error.NoSpaceLeft => "no space left",
+        error.OutOfMemory => "not enough memory",
+        error.OutputIsInput => "the output is the input",
+        error.NotAnArchive => "not an archive of mzarc",
+        error.ArchiveFromEarlierVersion => "made by an earlier version of mzarc, which is needed to decode it",
+        error.UnsupportedVersion => "made by a newer version of mzarc",
+        error.DamagedArchive => "the archive is damaged or cut off",
+        error.NotMzml, error.InvalidXml => "not a well-formed mzML file, which --lossy needs",
+        else => null,
+    };
+}
+
 fn refuse(comptime format: []const u8, args: anytype) bool {
     std.debug.print("error: " ++ format ++ "\n", args);
     return false;
@@ -85,10 +127,10 @@ fn run(
     out: *std.Io.Writer,
 ) !void {
     const input = options.input.?;
-    if (options.output) |output| if (isSameFile(io, input, output)) return error.OutputIsInput;
+    if (options.output) |output| if (isSameFile(io, input, output)) return report.ofOutput(error.OutputIsInput);
     const sizes = switch (command) {
         .encode => try archive.encode(allocator, io, input, options.output.?, if (options.lossy) .lossy else .exact, report),
-        .decode => try archive.decode(allocator, io, input, options.output.?),
+        .decode => try archive.decode(allocator, io, input, options.output.?, report),
         .inspect => try archive.inspect(allocator, io, input),
     };
     if (options.json) {

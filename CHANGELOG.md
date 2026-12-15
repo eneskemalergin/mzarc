@@ -24,8 +24,8 @@ Three changes need action:
 - **Speed and memory** (`encode`, `decode`): both modes are faster, above all on CPUs without AVX2. The exact mode needs less memory. The lossy mode needs somewhat more.
 - **Command line**:
   - `encode` takes a file of any name. Before, it took one that does not end in `.mzML` for a Dump V1 file.
-  - Options can stand before the file as well as after it.
-  - An error names the file that it is about.
+  - Options can stand before the file as well as after it, and `--help` works after a command too.
+  - An error says in words what is wrong, and names the file that it is about, whether that is the input or the output.
   - mzarc ends with status 1 when it gets no command.
 - **Existing outputs** (`encode`, `decode`): the old file stays in place until the new one is complete, even when the command is killed. On btrfs and ext4, replacing a file takes longer because of that.
 - **Program size**: the program is less than half as large.
@@ -34,6 +34,10 @@ Three changes need action:
 
 - **Dump V1** (`dump`, `dump-inspect`, `validate-adversarial`): these commands are gone, and `encode` no longer takes Dump V1 files. The options that only served them went too: `--intensity-quant`, `--mz-rans-min-gain`, `--intensity-rans-min-gain`, `--verbose-blocks`, `--verbose-timing`, and `--blocks`.
 - **Build option** (`-Dexact-v3`): there is only one kind of program. It uses AVX2 on CPUs that have it.
+
+### Fixed
+
+- **Interrupted commands** (`encode`, `decode`): Ctrl-C deletes the unfinished output. Before, it stayed in the folder, under a name of 16 letters and digits.
 
 ## [0.5.0] - 2026-12-05
 

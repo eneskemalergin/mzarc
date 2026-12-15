@@ -69,6 +69,12 @@ pub const Report = struct {
     changed: u64 = 0,
     kept: u64 = 0,
     failure: ?mzml.Diagnostic = null,
+    in_output: bool = false,
+
+    pub fn ofOutput(self: *Report, err: anytype) @TypeOf(err) {
+        self.in_output = true;
+        return err;
+    }
 };
 
 pub fn writeRounded(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, out: *std.Io.Writer, report: *Report) !u64 {

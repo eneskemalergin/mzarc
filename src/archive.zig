@@ -3,7 +3,8 @@
 //! document and a checksum of the blocks.
 //!
 //! An output is written beside its destination and renamed over it at the end, so a command that
-//! fails leaves the file that was there.
+//! fails leaves the file that was there. `deleteUnfinished` is for the handler of a signal that ends
+//! the program before that.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -56,6 +57,29 @@ const Header = extern struct {
     }
 };
 
+const Output = struct {
+    atomic: std.Io.File.Atomic,
+    name: [17]u8,
+
+    var unfinished: std.atomic.Value(?*const Output) = .init(null);
+
+    fn create(self: *Output, io: std.Io, path: []const u8) !void {
+        self.atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        self.name = std.fmt.hex(self.atomic.file_basename_hex) ++ .{0};
+        unfinished.store(self, .release);
+    }
+
+    fn deinit(self: *Output, io: std.Io) void {
+        self.atomic.deinit(io);
+        unfinished.store(null, .release);
+    }
+};
+
+pub fn deleteUnfinished() void {
+    const output = Output.unfinished.load(.acquire) orelse return;
+    _ = std.posix.system.unlinkat(output.atomic.dir.handle, output.name[0..16 :0], 0);
+}
+
 pub fn encode(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -64,26 +88,39 @@ pub fn encode(
     mode: Mode,
     report: *Report,
 ) !Sizes {
-    const cwd = std.Io.Dir.cwd();
-    const input = try cwd.openFile(io, input_path, .{});
+    const input = try std.Io.Dir.cwd().openFile(io, input_path, .{});
     defer input.close(io);
-    var output = try cwd.createFileAtomic(io, output_path, .{ .replace = true });
+    var output: Output = undefined;
+    output.create(io, output_path) catch |err| return report.ofOutput(err);
     defer output.deinit(io);
-    var file = output.file.writer(io, &.{});
+    var file = output.atomic.file.writer(io, &.{});
+    const sizes = writeArchive(allocator, io, input, &file, mode, report) catch |err|
+        return if (err == error.WriteFailed) report.ofOutput(file.err orelse err) else err;
+    output.atomic.replace(io) catch |err| return report.ofOutput(err);
+    return sizes;
+}
+
+fn writeArchive(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    input: std.Io.File,
+    file: *std.Io.File.Writer,
+    mode: Mode,
+    report: *Report,
+) !Sizes {
     try file.seekTo(@sizeOf(Header));
     var buffer: [READ_BYTES]u8 = undefined;
     var stored = file.interface.hashed(zipir.Crc32.init(), &buffer);
     var encoder: blocks.Encoder = try .init(allocator, &stored.writer);
     defer encoder.deinit();
-    const document = writeDocument(allocator, io, input, mode, &encoder, report) catch |err| {
-        const cause = if (err == error.WriteFailed) encoder.failure orelse err else err;
-        return if (cause == error.WriteFailed) file.err orelse err else cause;
-    };
+    const document = writeDocument(allocator, io, input, mode, &encoder, report) catch |err|
+        return if (err == error.WriteFailed) encoder.failure orelse err else err;
     try stored.writer.flush();
     const header: Header = .init(mode, encoder.len, stored.hasher.final());
-    try output.file.writePositionalAll(io, std.mem.asBytes(&header), 0);
-    try output.replace(io);
-    return .{ .mode = mode, .archive = file.pos, .document = document };
+    const sizes: Sizes = .{ .mode = mode, .archive = file.pos, .document = document };
+    try file.seekTo(0);
+    try file.interface.writeAll(std.mem.asBytes(&header));
+    return sizes;
 }
 
 fn writeDocument(
@@ -104,18 +141,24 @@ fn writeDocument(
     return len;
 }
 
-pub fn decode(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, output_path: []const u8) !Sizes {
-    const cwd = std.Io.Dir.cwd();
-    const input = try cwd.openFile(io, input_path, .{});
+pub fn decode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    input_path: []const u8,
+    output_path: []const u8,
+    report: *Report,
+) !Sizes {
+    const input = try std.Io.Dir.cwd().openFile(io, input_path, .{});
     defer input.close(io);
-    var output = try cwd.createFileAtomic(io, output_path, .{ .replace = true });
+    var output: Output = undefined;
+    output.create(io, output_path) catch |err| return report.ofOutput(err);
     defer output.deinit(io);
     const buffer = try allocator.alloc(u8, WRITE_BYTES);
     defer allocator.free(buffer);
-    var file = output.file.writer(io, buffer);
+    var file = output.atomic.file.writer(io, buffer);
     const sizes = restore(allocator, io, input, &file.interface) catch |err|
-        return if (err == error.WriteFailed) file.err orelse err else err;
-    try output.replace(io);
+        return if (err == error.WriteFailed) report.ofOutput(file.err orelse err) else err;
+    output.atomic.replace(io) catch |err| return report.ofOutput(err);
     return sizes;
 }
 

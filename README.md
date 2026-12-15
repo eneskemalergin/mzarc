@@ -98,7 +98,7 @@ A **lossy archive** holds the same document with rounded peaks, in the same bloc
 - A 64-bit m/z goes to the nearest 0.000002 Da, so it changes by at most 0.000001 Da. It stays exact where all values of its array are 32-bit values stored as 64-bit ones, as many instruments write them. 32-bit m/z arrays always stay exact.
 - Arrays that the file holds in zlib are stored without it, whatever they are, because zlib hides their values from the compressor. `decode` compresses them again, and writes the lengths, the index, and the checksum that fit.
 
-A command that fails leaves the output file that was there. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
+A command that fails, or is stopped with Ctrl-C, leaves the output file that was there and no other. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
 
 The format is 1.0, and not use-ready yet: archives may have to be made again after an update. Of the archives that earlier versions wrote, the exact ones of 0.5.0 can be read. The others are refused with `ArchiveFromEarlierVersion`; restore them with the version that wrote them.
 

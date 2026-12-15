@@ -144,6 +144,9 @@ test "[failure] - [output]: a file that cannot be encoded leaves the one that wa
     try std.testing.expect(std.meta.isError(files.encode("document", "archive", .lossy, &report)));
     try std.testing.expect(report.failure != null);
     try std.testing.expectError(error.FileNotFound, files.encode("missing", "archive", .exact, &report));
+    try std.testing.expect(!report.in_output);
+    try std.testing.expectError(error.FileNotFound, files.encode("document", "missing/archive", .exact, &report));
+    try std.testing.expect(report.in_output);
     const kept = try files.read("archive");
     defer allocator.free(kept);
     try std.testing.expectEqualStrings("kept", kept);
