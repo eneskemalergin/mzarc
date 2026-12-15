@@ -46,7 +46,7 @@ mzML -> mzarc encode -> .mzarc -> mzarc decode -> the same mzML
 - **Exact mode**, the default, restores the file byte for byte, whatever it holds.
 - **Lossy mode** (`--lossy`) makes smaller archives by rounding the peaks of the spectra within [stated limits](#how-it-works). Everything else stays as it was: metadata, identifiers, other arrays, chromatograms, and XML text. The restored file does not say that it was rounded; only the archive does, so keep or label lossy files yourself.
 
-mzarc runs on one thread. It reads mzML through [zmz](https://github.com/eneskemalergin/zmz), a Zig library for mass spectrometry formats. The archive format is under development, so no mode is use-ready yet.
+mzarc runs on one thread. It reads mzML through [zmz](https://github.com/eneskemalergin/zmz), a Zig library for mass spectrometry formats. The archive format can still change, so keep the original files for now.
 
 ## Quick start
 
@@ -96,28 +96,28 @@ A **lossy archive** holds the same document with rounded peaks, in the same bloc
 
 - An intensity keeps its first 12 binary digits, so it changes by at most 0.025%, and a count below 4,096 not at all.
 - A 64-bit m/z goes to the nearest 0.000002 Da, so it changes by at most 0.000001 Da. It stays exact where all values of its array are 32-bit values stored as 64-bit ones, as many instruments write them. 32-bit m/z arrays always stay exact.
-- Arrays that the file holds in zlib are stored without it, whatever they are, because zlib hides their values from the compressor. `decode` compresses them again, and writes the lengths, the index, and the checksum that fit.
+- Arrays that the file holds in zlib are stored without it, whatever they are, because zlib hides their values from the compressor. `decode` compresses them again, so the restored file is longer or shorter than the original. It writes the array lengths, the index, and the checksum that fit.
 
 A command that fails, or is stopped with Ctrl-C, leaves the output file that was there and no other. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
 
-The format is 1.0, and not use-ready yet: archives may have to be made again after an update. Of the archives that earlier versions wrote, the exact ones of 0.5.0 can be read. The others are refused with `ArchiveFromEarlierVersion`; restore them with the version that wrote them.
+The format is not final yet: archives may have to be made again after an update. Of the archives that earlier versions wrote, the exact ones of 0.5.0 can be read. The others are refused with `ArchiveFromEarlierVersion`; restore them with the version that wrote them.
 
-The CI workflow runs the Debug and ReleaseFast gates on Ubuntu (x86-64) and macOS (Apple Silicon). Windows and Linux on Arm are not supported claims.
+CI tests every change on Ubuntu (x86-64) and macOS (Apple Silicon). Linux on Arm is tested under emulation before a release. Windows is not supported.
 
 ## Development
 
-Run the focused and combined local gates with Zig 0.16.0:
+The tests alone, and everything that CI runs:
 
 ```bash
 zig build test --summary all
 zig build ci --release=fast --summary all
 ```
 
-The combined gate runs the tests, and then checks the installed program: round trips, what it prints and refuses, and that every command works on a file larger than the memory it is given. It does not require Python or local mzML data.
+The second command runs the tests, and then checks the installed program: round trips, what it prints and refuses, and that every command works on a file larger than the memory it is given. It does not require Python or local mzML data.
 
 [bench/README.md](bench/README.md#run-it) says how to run the benchmark.
 
-Repository responsibilities stay narrow:
+What is where:
 
 ```text
 src/         The compressor and the command
@@ -135,10 +135,10 @@ Current directions include:
 
 - Compress other open formats, MGF and imzML, as well as mzML.
 - A codec for single spectra, in the place of MS-Numpress, for other programs to use as a library.
-- Finish supported-host memory and release checks before declaring `.mzarc` use-ready.
-- Broaden correctness, performance, and memory checks across acquisition shapes, file sizes, and supported hosts.
+- Settle the archive format, so that every later version reads the archives of today.
+- Test on more kinds of files, instruments, and machines.
 
-Concurrency remains outside the current product scope.
+Using several threads is not planned.
 
 ## References
 

@@ -12,7 +12,7 @@ Three changes need action:
 
 - **Restore older archives with the version that wrote them.** This version reads its own archives and the exact ones of 0.5.0. It refuses lossy archives of earlier versions, exact archives from before 0.5.0, and archives of Dump V1 files, with the error `ArchiveFromEarlierVersion`.
 - **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two Dump V1 files. mzDiff compares the mzML files themselves and shows what differs.
-- **Look for `document bytes` in scripts that read what the commands print.** `encode` called this line `source bytes`, and `decode` called it `output bytes`. The JSON of `inspect` no longer has `kind`, `codec`, and `stream_bytes`.
+- **Adapt scripts that read what the commands print.** All three commands print `mode`, `archive bytes`, and `document bytes` now. `encode` called the last line `source bytes`, and `decode` called it `output bytes`. The first line of both, with the names of the two files, is gone. So are `file`, `kind`, `codec`, and `stream bytes` in the text of `inspect`. Its JSON still has `file`, but not the other three.
 
 ### Changed
 
@@ -21,7 +21,7 @@ Three changes need action:
   - An intensity changes by at most 0.025% and keeps its sign. Before, the limit depended on the largest value of its array and was wider. The limit for m/z is the same.
   - Ion mobility, chromatograms, and all other arrays in zlib take less space too. They come back with the same values, and with new zlib data.
   - An array that cannot be decoded, a wrong index, and a wrong checksum no longer stop the command. The array and the index stay as they are, and the restored file gets a checksum that fits.
-- **Speed and memory** (`encode`, `decode`): both modes are faster, above all on CPUs without AVX2. The exact mode needs less memory. The lossy mode needs somewhat more.
+- **Speed and memory** (`encode`, `decode`): both modes are faster, above all on CPUs without AVX2. The exact mode needs less memory, and the lossy mode needs several times as much as before.
 - **Command line**:
   - `encode` takes a file of any name. Before, it took one that does not end in `.mzML` for a Dump V1 file.
   - Options can stand before the file as well as after it, and `--help` works after a command too.
@@ -32,7 +32,7 @@ Three changes need action:
 
 ### Removed
 
-- **Dump V1** (`dump`, `dump-inspect`, `validate-adversarial`): these commands are gone, and `encode` no longer takes Dump V1 files. The options that only served them went too: `--intensity-quant`, `--mz-rans-min-gain`, `--intensity-rans-min-gain`, `--verbose-blocks`, `--verbose-timing`, and `--blocks`.
+- **Dump V1** (`dump`, `dump-inspect`, `validate`, `validate-adversarial`): these commands are gone. `encode` stores a Dump V1 file like any other file now, without knowing what is in it. The options that only served them went too: `--intensity-quant`, `--mz-rans-min-gain`, `--intensity-rans-min-gain`, `--verbose-blocks`, `--verbose-timing`, and `--blocks`.
 - **Build option** (`-Dexact-v3`): there is only one kind of program. It uses AVX2 on CPUs that have it.
 
 ### Fixed
