@@ -20,6 +20,7 @@ from rows import BENCH, GENERAL, MAIN, MIB, TOOLS, break_even, count, gain, load
 EXACT, LOSSY, OTHER = "mzarc exact", "mzarc lossy", "MScompress"
 GIVES_BACK = {"exact": "identical file", "values": "same values", "lossy": "rounded peaks"}
 CLOSE = 1.2  # the same program can differ by this much from one day to another
+SAME_RUN = 1.05  # and by this much within a run, which is how zstd is timed beside mzarc
 SPREAD = 5  # an interquartile range above this many percent of the median is named
 TOO_SMALL = 1 << 20  # the times on a smaller file are those of starting a program
 FIGURES = {
@@ -96,11 +97,15 @@ def ratios(files, name, other, key):
     return [f["tools"][name][key] / f["tools"][other][key] for f in files if name in f["tools"] and other in f["tools"]]
 
 
-def pace(timed):
-    """How fast mzarc is beside `zstd -3`, over compressing and decompressing every timed file."""
-    speeds = ratios(timed, EXACT, "zstd -3", "encode_rate") + ratios(timed, EXACT, "zstd -3", "decode_rate")
-    words = "at least as fast as" if min(speeds) >= 1 else "slower than" if max(speeds) < 1 else "about as fast as"
-    return f"{words} `zstd -3`, at {span(speeds, '{:.1f}')} times its speed"
+def pace(timed, key):
+    """How much faster or slower than `zstd -3` mzarc exact is."""
+    changes = [100 * (r - 1) for r in ratios(timed, EXACT, "zstd -3", key)]
+    low, high = round(min(changes)), round(max(changes))
+    if low >= 0:
+        return f"{span([low, high], '{}%')} faster"
+    if high <= 0:
+        return f"{span([-high, -low], '{}%')} slower"
+    return f"between {-low}% slower and {high}% faster"
 
 
 def plain(row):
@@ -120,8 +125,8 @@ def every_number(file):
         ["Method", "Compress (ms)", "IQR (ms)", "Decompress (ms)", "IQR (ms)", "Runs", "Measured"],
         [[plain(r), f"{r['encode_ms']:,.1f}", f"{r['encode_iqr']:,.1f}", f"{r['decode_ms']:,.1f}", f"{r['decode_iqr']:,.1f}",
           r["samples"], r["measured"]] for r in rows])
-    notes = ["- Threads are given for compressing / decompressing. Memory is the peak in MiB. IQR is the interquartile range: how far the "
-             "middle half of the runs is spread."]
+    notes = ["- Threads are given for compressing / decompressing, and I/O stands for threads that only read and write. Memory is the "
+             "peak in MiB. IQR is the interquartile range: how far the middle half of the runs is spread."]
     notes += [f"- `{plain(r)}` is not measured: {r['note']}." for r in file["failed"]]
     spreads = sorted(((100 * r[f"{side}_iqr"] / r[f"{side}_ms"], f"`{plain(r)}` {word}") for r in rows
                       for side, word in (("encode", "compressing"), ("decode", "decompressing"))), reverse=True)
@@ -149,11 +154,13 @@ def not_best(files, timed):
             by = [100 * (1 - r) for r in ratios(less, name, EXACT, "bytes")]
             out.append(f"- **Size:** `{name}` is smaller on {all_of(len(less), len(files))} files, by {span(by, '{:.1f}%')}: "
                        f"{listed(f['about'] for f in less)}.")
-    for where, words in (("tools", ""), ("four", " with four threads")):
+    for where, threads in (("tools", ""), ("four", " with four threads")):
         for name, _, _ in TOOLS[2:]:
             for key, verb in (("encode_rate", "compresses"), ("decode_rate", "decompresses")):
+                own_threads = threads and name.startswith("zstd") and key == "decode_rate"
+                words = ", which by default reads and writes on threads of their own," if own_threads else threads
                 faster = [f[where][name][key] / f["tools"][EXACT][key] for f in timed if name in f[where]]
-                faster = [r for r in faster if r > CLOSE]
+                faster = [r for r in faster if r > (SAME_RUN if name.startswith("zstd") else CLOSE)]
                 if faster:
                     out.append(f"- **Speed:** `{name}`{words} {verb} {span(faster, '{:.1f}')} times as fast on "
                                f"{all_of(len(faster), len(timed))} timed files.")
@@ -198,7 +205,8 @@ def values(files):
         "gain_zlib": span([gain(f) for f in ahead if f["arrays"] == "zlib"], "{:.1f}%"),
         "gain_middle": f"{sorted(gain(f) for f in files if f['arrays'] == 'zlib')[sum(f['arrays'] == 'zlib' for f in files) // 2]:.1f}%",
         "gain_plain": span([gain(f) for f in ahead if f["arrays"] == "plain"], "{:.1f}%"),
-        "pace": pace(timed),
+        "pace_compress": pace(timed, "encode_rate"),
+        "pace_decompress": pace(timed, "decode_rate"),
         "memory": f"{max(f['tools'][EXACT]['memory'] for f in timed):.1f}",
         "xz_compress": span(ratios(timed, "xz -6", EXACT, "encode_ms"), "{:.0f}"),
         "lossy_size": span([f["tools"][LOSSY]["percent"] for f in peaks], "{:.0f}%"),

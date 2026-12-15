@@ -13,7 +13,7 @@ What you get back after decompressing:
 ## In short
 
 - **Size:** mzarc exact makes smaller archives than `zstd -3`, `gzip -6`, and `xz -6` on $ahead files. Compared with the best of the three they are $gain_zlib smaller (median $gain_middle) where the mzML stores its peaks with zlib, as most do, and $gain_plain where it stores them uncompressed.
-- **Speed and memory:** mzarc exact is $pace, and needs at most $memory MiB of memory. `xz -6` takes $xz_compress times as long to compress.
+- **Speed and memory:** on one thread, mzarc exact compresses $pace_compress than `zstd -3` and decompresses $pace_decompress. It needs at most $memory MiB of memory. `xz -6` takes $xz_compress times as long to compress.
 - **Lossy mode:** the archives are $lossy_size of the mzML. Compressing takes $lossy_compress times as long as with mzarc exact, and decompressing $lossy_decompress times.
 - **MScompress:** the archives are smaller than those of mzarc exact on $other_ahead files, by $other_gain. Decompressing takes $other_decompress times as long, and it needs $other_memory MiB of memory.
 
@@ -23,7 +23,7 @@ $figure_overview
 
 - Speed is in MiB of mzML per second. Memory is the peak while compressing or decompressing, whichever is higher.
 - `-3` and `-6` are the default compression levels of zstd, gzip, and xz.
-- mzarc is timed again for every version, the other tools are not, so their times are from an earlier day. The machine is the same, but its speed varies from day to day. Differences in speed below $close mean nothing.
+- mzarc and zstd are timed in one run, for every version. The times of the other tools are from an earlier day. The machine is the same, but its speed varies from day to day, so differences below $close mean nothing there.
 
 $every_number
 
@@ -67,7 +67,7 @@ The two lines of mzarc cross between $lossy_from and $lossy_until, depending on 
 
 $figure_threads
 
-mzarc uses one thread. `zstd -3` compresses $four_itself times as fast with four threads as with one. That is $four_faster times as fast as mzarc exact, for $four_memory MiB of memory instead of $one_memory. zstd always decompresses on one thread.
+mzarc uses one thread. `zstd -3` compresses $four_itself times as fast with four threads as with one. That is $four_faster times as fast as mzarc exact, for $four_memory MiB of memory instead of $one_memory. It decompresses on one thread in any case, but unless told otherwise it reads and writes on others, which makes it a little faster.
 
 ## What the lossy mode changes
 
@@ -107,7 +107,7 @@ bash bench/run.sh --check        # tests the benchmark itself
 ```
 
 - `run.sh` needs Zig 0.16.0, zebrac 0.6.2 (Linux only), jq, and the tools it compares. It finds the files of [inputs.tsv](inputs.tsv) by their size, below `~/Github/data/mzml` or the folder that `MZARC_DATA` names.
-- It times mzarc and takes the results of the other tools from the last run, which makes it a matter of minutes. `--peers` times those again too, which takes about an hour.
+- It times mzarc and zstd and takes the results of the other tools from earlier runs, which makes it a matter of minutes. `--peers` times those again too, which takes about an hour.
 - Between two releases, `--version` names the version that the build is for, as in `--version 0.6.0`.
 - [results/rows.tsv](results/rows.tsv) has every number, one row for each tool and file. [results/files.tsv](results/files.tsv) says what is in each file and how its run went. [report.py](report.py) makes this page from them, with the words of [page.md](page.md).
 

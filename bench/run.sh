@@ -10,8 +10,9 @@
 # from them. The second form writes the rows and a report on one file, with 5 timed runs or --samples of
 # them, to --output DIR or a new directory below tmp/bench/runs.
 #
-# mzarc is measured every time. The rows of the other tools are used again, because neither they nor the
-# files change. Each is kept below tmp/bench/cache as soon as it is measured, so a run that is stopped
+# mzarc is measured every time, and so is zstd, its closest rival, because only times of one run compare
+# well. The rows of the other tools are used again, because neither they nor the files change, and some of
+# them take minutes. Each is kept below tmp/bench/cache as soon as it is measured, so a run that is stopped
 # loses none, and in bench/results once a run is complete. --peers measures them anew.
 #
 # The page names a version of mzarc and not a commit. Between two releases, --version says which one the
@@ -90,8 +91,11 @@ if $check; then
     holds complete 'too small' '| mzarc exact ' '| mzarc lossy ' '| xz -6 -T4 ' '| MScompress -t4 '
     echo 'PASS a complete run'
     run again cache
-    diff <(grep -v $'\tmzarc ' "$scratch/complete/rows.tsv") <(grep -v $'\tmzarc ' "$scratch/again/rows.tsv") >&2 || die 'the rows of the other tools are not used again'
-    ! diff -q <(grep $'\tmzarc ' "$scratch/complete/rows.tsv") <(grep $'\tmzarc ' "$scratch/again/rows.tsv") >/dev/null || die 'mzarc is not measured again'
+    timed=$'\t(mzarc|zstd) '
+    diff <(grep -vE "$timed" "$scratch/complete/rows.tsv") <(grep -vE "$timed" "$scratch/again/rows.tsv") >&2 || die 'the rows of the other tools are not used again'
+    for tool in mzarc zstd; do
+        ! diff -q <(grep $'\t'"$tool " "$scratch/complete/rows.tsv") <(grep $'\t'"$tool " "$scratch/again/rows.tsv") >/dev/null || die "$tool is not measured again"
+    done
     echo 'PASS a run that uses rows again'
     # With one worker this tool restores a file that is cut off, with more one that holds another value.
     mkdir "$scratch/fake"
@@ -189,6 +193,7 @@ add() {
 
 # METHOD : adds the row that an earlier run kept, if there is one, and if it has times where they are wanted.
 kept() {
+    ((samples == 0)) || [[ "$1" != zstd* ]] || return 1
     ! $peers && awk -F'\t' -v input="$label" -v method="$1" -v timed="$samples" '
         $1 == input && $3 == method && ($7 > 0 || timed == 0) { print; found = 1; exit } END { exit !found }' \
         <(cat "$cache" "$results/rows.tsv" 2>/dev/null) >>"$work/rows.tsv"
@@ -258,6 +263,10 @@ one() {
     cmp "$source" "$b" || die "mzarc does not give $label back"
     add exact 'mzarc exact' "$single" "$mzarc" "$(stat -c %s "$a")" "$(<"$work/encode")" "$(<"$work/decode")" ''
     exact_arrays=$("$python" -I bench/arrays.py "$a")
+    rm -- "$a" "$b"
+    exact 'zstd -3 --single-thread' "$single" "$a" "$b" zstd -q -3 --single-thread --no-asyncio "$source" -o "$a" -- zstd -q -d --no-asyncio "$a" -o "$b"
+    ((samples == 0)) ||
+        exact "zstd -3 -T$threads [P]" "$threads / 1+I/O" "$a" "$b" zstd -q -3 "-T$threads" "$source" -o "$a" -- zstd -q -d "$a" -o "$b"
     measure "$a" encode "$mzarc" encode "$source" -o "$a" --lossy
     measure "$b" decode "$mzarc" decode "$a" -o "$b"
     "$compare" "$source" "$b" --lossy >"$work/errors" || die "a value of the lossy archive of $label is off by too much"
@@ -288,12 +297,10 @@ one() {
         zebrac "$(zebrac --version)"
     )
 
-    exact 'zstd -3 --single-thread' "$single" "$a" "$b" zstd -q -3 --single-thread --no-asyncio "$source" -o "$a" -- zstd -q -d --no-asyncio "$a" -o "$b"
     beside 'gzip -6' "$single" gz gzip -6 -n
     beside 'xz -6 -T1' "$single" xz xz -q -6 -T 1
     values 'MScompress -t1' 1 "$single"
     if ((samples > 0)); then
-        exact "zstd -3 -T$threads [P]" "$threads / 1" "$a" "$b" zstd -q -3 "-T$threads" --no-asyncio "$source" -o "$a" -- zstd -q -d --no-asyncio "$a" -o "$b"
         beside 'pigz -6 -p1' "$single" gz pigz -6 -n -p 1
         beside "pigz -6 -p$threads [P]" "$many" gz pigz -6 -n -p "$threads"
         beside "xz -6 -T$threads [P]" "$many" xz xz -q -6 -T "$threads"

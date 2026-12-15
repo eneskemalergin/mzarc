@@ -50,15 +50,17 @@ def load(directory):
             file["failed"].append(r)
             continue
         file["methods"][r["method"]] = worked_out(r, file["size"])
+    order = [method for _, single, many in TOOLS for method in (single, many)]
     for file in files:
+        file["methods"] = dict(sorted(file["methods"].items(), key=lambda m: order.index(m[0])))
         for name, single, many in TOOLS:
             if single in file["methods"]:
                 file["tools"][name] = file["methods"][single]
             if many in file["methods"]:
                 file["four"][name] = file["methods"][many]
         file["timed"] = file["tools"]["mzarc exact"]["timed"]
-    order = list(listed)
-    return sorted(files, key=lambda f: order.index(f["label"]) if f["label"] in order else -1)
+    labels = list(listed)
+    return sorted(files, key=lambda f: labels.index(f["label"]) if f["label"] in labels else -1)
 
 
 def worked_out(r, size):
