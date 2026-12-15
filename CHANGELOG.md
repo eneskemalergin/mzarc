@@ -6,6 +6,8 @@ All notable changes to mzarc are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
 mzarc is a file compressor and nothing else: the second way in, through Dump V1 files, is gone. Exact archives are the same as in 0.5.0, and take less time and memory. Lossy archives are smaller on most files and keep the intensities more exactly.
 
 Three changes need action:
@@ -441,6 +443,7 @@ The initial prototype bootstraps mzarc as a Zig codec experiment with Python mzM
 - **Project:**
   - Adds the Zig build, initial codec skeleton, and mzML-to-dump converter.
 
+[0.6.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.6.0
 [0.5.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.5.0
 [0.4.1]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.0
