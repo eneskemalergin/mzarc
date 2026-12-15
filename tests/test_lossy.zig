@@ -365,6 +365,19 @@ test "[edge] - [lossy mode]: an array it cannot replace exactly stays as it is" 
     }
 }
 
+test "[regression] - [lossy mode]: an array is stored wherever its tag lies in the buffer" {
+    var files: Files = .init();
+    defer files.deinit();
+    const array = "<binaryDataArray encodedLength=\"24\"><cvParam accession=\"" ++ FLOAT32 ++ "\"/><cvParam accession=\"" ++ INTENSITY ++
+        "\"/><cvParam accession=\"" ++ ZLIB ++ "\"/><binary>eJw7e+aM7ayZkg4AFqIELw==</binary></binaryDataArray>";
+    const buffer: [64 << 10]u8 = @splat(' ');
+    for (0..array.len) |inside| {
+        const spectrum = try std.mem.concat(allocator, u8, &.{ buffer[BEFORE_ARRAY.len + inside ..], array });
+        defer allocator.free(spectrum);
+        try expectKept(&files, spectrum, 1);
+    }
+}
+
 test "[failure] - [lossy mode]: refuses what is no mzML, or cannot be marked" {
     var files: Files = .init();
     defer files.deinit();

@@ -203,7 +203,7 @@ const Rounder = struct {
                     .referenceable_param_group => group = try self.addGroup(element.attribute(null, "id") orelse continue),
                     .binary_data_array => array = .{
                         .length = numberOf(element, "arrayLength") orelse default_length,
-                        .digits = if (element.attribute(null, "encodedLength")) |length| try self.digitsOf(length) else null,
+                        .digits = if (element.attribute(null, "encodedLength")) |length| try self.digitsOf(length, event.span.end) else null,
                     },
                     .binary => if (array) |open_array| {
                         const plain_tag = event.span.end - event.span.start == blocks.OPEN_TAG.len and !element.empty_element_syntax;
@@ -239,8 +239,9 @@ const Rounder = struct {
         return std.fmt.parseInt(usize, attribute.value, 10) catch null;
     }
 
-    fn digitsOf(self: *Rounder, attribute: mzml.Events.Attribute) !?Span {
-        const source = try self.sourceAt(attribute.offset, attribute.value.len + 1);
+    fn digitsOf(self: *Rounder, attribute: mzml.Events.Attribute, tag_end: u64) !?Span {
+        if (tag_end - attribute.offset > self.window.len) return null;
+        const source = try self.sourceAt(attribute.offset, @intCast(tag_end - attribute.offset));
         const quote = std.mem.indexOfAny(u8, source, "\"'") orelse return null;
         const value = source[quote + 1 ..];
         if (attribute.value.len == 0 or std.mem.indexOfNone(u8, attribute.value, "0123456789") != null) return null;
