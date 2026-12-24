@@ -9,21 +9,21 @@
 </p>
 
 <p align="center">
-  Domain-specific compression for mzML-derived mass spectrometry spectra.<br />
-  On the reference file: 75.55 MiB of mzML to a 22.67 MiB archive that restores it byte for byte, smaller than xz -6.
+  A file compressor for mass spectrometry data.<br />
+  On the reference file: 75.55 MiB of mzML to a 22.66 MiB archive that restores it byte for byte, smaller than xz -6.
 </p>
 
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/zig-0.16.0-F7A41D?style=flat-square&amp;logo=zig&amp;logoColor=white" alt="Zig 0.16.0" /></a>
-  <a href="#format-and-validation"><img src="https://img.shields.io/badge/status-research%20prototype-C17D10?style=flat-square" alt="Research prototype" /></a>
-  <a href="CHANGELOG.md#050---2026-12-04"><img src="https://img.shields.io/badge/version-0.5.0-8B5CF6?style=flat-square" alt="Version 0.5.0" /></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/status-research%20prototype-C17D10?style=flat-square" alt="Research prototype" /></a>
+  <a href="CHANGELOG.md#060---2026-12-15"><img src="https://img.shields.io/badge/version-0.6.0-8B5CF6?style=flat-square" alt="Version 0.6.0" /></a>
   <a href="https://github.com/eneskemalergin/mzarc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eneskemalergin/mzarc/ci.yml?event=pull_request&amp;style=flat-square&amp;logo=github&amp;label=CI" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4B9D6E?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-CHANGELOG-E05D44?style=flat-square" alt="Changelog" /></a>
-  <a href="https://github.com/eneskemalergin/mzarc/blob/main/bench/README.md"><img src="https://img.shields.io/badge/benchmarks-6%20inputs-0066CC?style=flat-square" alt="Benchmarks" /></a>
+  <a href="https://github.com/eneskemalergin/mzarc/blob/main/bench/README.md"><img src="https://img.shields.io/badge/benchmarks-19%20files-0066CC?style=flat-square" alt="Benchmarks" /></a>
   <a href="https://github.com/eneskemalergin/mzarc/issues"><img src="https://img.shields.io/badge/issues-GitHub-8B5CF6?style=flat-square" alt="GitHub issues" /></a>
 </p>
 
@@ -37,131 +37,95 @@
 
 ## What mzarc does
 
-`mzarc` is a research codec for mass spectrometry data. It keeps the CLI natively single-threaded and reads mzML through [zmz](https://github.com/eneskemalergin/zmz), a Zig mzML library. It has two archive paths:
+`mzarc` does for mzML files what gzip and zstd do for any file: it makes them smaller and gives them back byte for byte. It knows what an mzML holds, so its archives are smaller than those of `xz -6` on the [benchmark](#benchmark). Archiving a file and restoring it take about as long as with `zstd -3`, and about 5 MiB of memory.
 
 ```text
-mzML -> mzarc encode -> .mzarc -> mzarc decode -> mzML
-mzML -> mzarc dump -> Dump V1 -> mzarc encode -> .mzarc -> mzarc decode -> Dump V1
+mzML -> mzarc encode -> .mzarc -> mzarc decode -> the same mzML
 ```
 
-- **mzML documents.** Exact mode restores the source file byte for byte. Lossy mode quantizes spectrum m/z (f64) and intensity arrays and changes nothing else; m/z arrays whose values are f32 stored as f64, as many instruments write them, come back exact: metadata, identifiers, other arrays, chromatograms, and XML text stay as they were, and decode rebuilds `encodedLength`, the index offsets, and `fileChecksum` for the new byte positions. The decoded document carries no marker of the lossy step; only the archive records it, so keep or label lossy outputs yourself. On the 75.55 MiB reference file, exact mode writes 30.00% of the source and lossy mode 20.56% ([bench/README.md](bench/README.md)).
-- **Dump V1 spectra.** Spectrum-aware transforms and entropy coding compress the fields Dump V1 retains, one active block at a time, with a lossless mode and a controlled lossy intensity mode.
+- **Exact mode**, the default, restores the file byte for byte, whatever it holds.
+- **Lossy mode** (`--lossy`) makes smaller archives by rounding the peaks of the spectra within [stated limits](#how-it-works). Everything else stays as it was: metadata, identifiers, other arrays, chromatograms, and XML text. The restored file does not say that it was rounded; only the archive does, so keep or label lossy files yourself.
 
-The `.mzarc` 1.0 format remains under development, so no mode is use-ready yet.
+mzarc runs on one thread. It reads mzML through [zmz](https://github.com/eneskemalergin/zmz), a Zig library for mass spectrometry formats. The archive format can still change, so keep the original files for now.
 
 ## Quick start
 
-mzarc uses Zig 0.16.0 from `PATH`. The first build fetches zmz 0.2.0 and its zipir 0.5.0 dependency by URL and hash; wthecksum `crc32` is vendored in `vendor/crc32`. Building, testing, and running mzarc do not require Python.
+mzarc uses Zig 0.16.0 from `PATH`. The first build fetches zmz 0.2.0 and zipir 0.5.0 by URL and hash. Building, testing, and running mzarc do not require Python.
 
 ```bash
 zig build --release=fast
 ```
 
-Archive an mzML document exactly or lossily, check the archive, then restore it. `inspect` reads the whole archive without writing the document and reports its restored size:
+Archive an mzML file, check the archive, and restore the file. `inspect` reads the whole archive without writing the document and reports its restored size:
 
 ```bash
 ./zig-out/bin/mzarc encode input.mzML -o input.mzarc
-./zig-out/bin/mzarc encode input.mzML -o input.lossy.mzarc --lossy
 ./zig-out/bin/mzarc inspect input.mzarc
 ./zig-out/bin/mzarc decode input.mzarc -o restored.mzML
 ```
 
-Check a lossy mzML round trip peak by peak: each value must be unchanged or carry the documented lossy transform within its bound.
+`--lossy` makes the smaller archive with rounded peaks. The other two commands read both kinds:
 
 ```bash
-./zig-out/bin/mzarc decode input.lossy.mzarc -o restored.lossy.mzML
-./zig-out/bin/mzarc dump input.mzML -o input.bin
-./zig-out/bin/mzarc dump restored.lossy.mzML -o restored.lossy.bin
-./zig-out/bin/mzarc validate input.bin restored.lossy.bin --mode=mzml-lossy
+./zig-out/bin/mzarc encode input.mzML -o input.lossy.mzarc --lossy
 ```
 
-Convert an mzML file to Dump V1, encode its retained spectra, and inspect the archive:
+[mzDiff](https://github.com/eneskemalergin/mzDiff) shows what differs between two mzML files.
 
-```bash
-./zig-out/bin/mzarc dump input.mzML -o input.bin
-./zig-out/bin/mzarc encode input.bin -o input.mzarc
-./zig-out/bin/mzarc inspect input.mzarc
-```
-
-Decode and validate a lossless round trip:
-
-```bash
-./zig-out/bin/mzarc decode input.mzarc -o restored.bin
-./zig-out/bin/mzarc validate input.bin restored.bin --mode=lossless
-```
-
-The release build installs a stripped ReleaseFast binary for the host architecture's baseline CPU. It retains frame pointers and unwind metadata. Run `zig build` for a native-host Debug binary with symbols.
+The release build is a stripped program of 0.7 MB for the baseline CPU of the host's architecture. On x86-64 it uses AVX2 where the CPU has it, with the same results. Run `zig build` for a Debug build with symbols.
 
 ## Benchmark
 
-[bench/README.md](bench/README.md) compares mzarc with gzip, zstd, xz, and MScompress on three inputs of different shapes, every method reading the mzML file; each input has its own report with the parallel runs, timing spread, and validation commands. Single-threaded results for the byte-exact document archives:
-
-| Input     | mzarc exact | Smallest peer | mzarc decode (MiB/s) | zstd -3 decode (MiB/s) | mzarc decode RSS (MiB) |
-| --------- | ----------: | ------------: | -------------------: | ---------------------: | ---------------------: |
-| 15HCD     |      30.00% |        30.96% |                  891 |                    939 |                   4.55 |
-| KOR2491   |      70.99% |        71.99% |                  671 |                    651 |                   3.45 |
-| crosslink |      70.61% |        71.05% |                  832 |                    638 |                   4.25 |
-
-- Sizes are a share of the mzML; the smallest peer is the smallest of gzip -6, zstd -3, and xz -6 on one thread.
-- The exact archive is the smallest on all three. It decodes faster than `zstd -3` on KOR2491 and crosslink and 5% slower on 15HCD, and encodes at 303 to 434 MiB/s, 57 to 176 times faster than `xz -6`.
-- The lossy document archive is 20.56%, 44.44%, and 15.78% of the mzML on the same inputs.
-
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/01-size-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="bench/summary/01-size-light.png">
-    <img src="bench/summary/01-size-light.png" alt="Archive size as a share of the mzML, per input and tool" width="100%">
-  </picture>
+  <a href="bench/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="bench/figures/1-overview-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="bench/figures/1-overview-light.png">
+      <img src="bench/figures/1-overview-light.png" alt="Bars of archive size, speed of compressing and decompressing, and peak memory for mzarc exact, mzarc lossy, zstd, gzip, xz, and MScompress, on three mzML files" width="100%">
+    </picture>
+  </a>
 </p>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/summary/02-speed-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="bench/summary/02-speed-light.png">
-    <img src="bench/summary/02-speed-light.png" alt="Encode and decode speed per input and tool" width="100%">
-  </picture>
-</p>
+[bench/README.md](bench/README.md) has more files, every number, and how they are measured.
 
-Every tool ran in the same batch on one shared host, so the comparison is fair within an input; absolute speeds move with the host's load, which each report records.
+## How it works
 
-## Format and validation
+An **exact archive** holds the file as a stream of blocks of 512 KiB. A block separates the text of the document, the numbers in it, and its arrays, and codes each with what suits it: a dictionary of repeated text, columns of numbers, byte planes, rANS, and deflate. Memory depends on neither the size of the file nor that of its arrays.
 
-Format 1.0 defines Dump V1, its numeric transforms, every stored field, and the reader rejection rules. The codec is single-threaded, preserves global scan order, and leaves an existing destination unchanged when encode or decode fails. It accepts at most 500,000 spectra and 500,000 blocks. Each block is limited to 128 spectra and 524,288 peaks, with derived payload limits checked before proportional allocation or read. These limits keep the measured 64-bit process below the 64 MiB release ceiling; final supported-host confirmation is still pending.
+A **lossy archive** holds the same document with rounded peaks, in the same blocks:
 
-Lossless mode returns every accepted Dump V1 field with the same bits, including each supported f64 m/z value. Lossy m/z uses a nominal half-step of 0.000001 Da at the default scale, plus normal f64 operation rounding. The validator recomputes that transform and requires the decoded f64 bits to match. Intensity error is checked in `log1p` space; its format-wide limit depends on `--intensity-quant` and is about 0.5430% on `1 + intensity` at the default 16,384 levels. A custom validation level must match the value used for encoding.
+- An intensity keeps its first 12 binary digits, so it changes by at most 0.025%, and a count below 4,096 not at all.
+- A 64-bit m/z goes to the nearest 0.000002 Da, so it changes by at most 0.000001 Da. It stays exact where all values of its array are 32-bit values stored as 64-bit ones, as many instruments write them. 32-bit m/z arrays always stay exact.
+- Arrays that the file holds in zlib are stored without it, whatever they are, because zlib hides their values from the compressor. `decode` compresses them again, so the restored file is longer or shorter than the original. It writes the array lengths, the index, and the checksum that fit.
 
-Format 1.0 is not use-ready yet. Development archives may need regeneration, and compatibility with earlier development layouts is not promised.
+A command that fails, or is stopped with Ctrl-C, leaves the output file that was there and no other. A symbolic link at the output path is replaced by the new file; the file it points to is left alone. A CRC-32 covers what an archive stores, and an archive that is damaged or cut off is refused.
 
-Block checksums use CRC-32/ISO-HDLC from wthecksum `crc32`, a Zig library by the same author, vendored in `vendor/crc32` until its own repository is published. It selects PCLMUL or VEX PCLMUL on x86-64 and the CRC32 or PMULL instructions on AArch64 at run time, and keeps a portable table path. The CI workflow runs the Debug and ReleaseFast gates on Ubuntu (x86-64) and macOS (Apple Silicon). Windows and Linux on Arm are not supported claims.
+The format is not final yet: archives may have to be made again after an update. Of the archives that earlier versions wrote, the exact ones of 0.5.0 can be read. The others are refused with `ArchiveFromEarlierVersion`; restore them with the version that wrote them.
+
+CI tests every change on Ubuntu (x86-64) and macOS (Apple Silicon). Linux on Arm is tested under emulation before a release. Windows is not supported.
 
 ## Development
 
-Run the focused and combined local gates with Zig 0.16.0:
+The tests alone, and everything that CI runs:
 
 ```bash
 zig build test --summary all
 zig build ci --release=fast --summary all
 ```
 
-The combined release gate runs ReleaseFast tests, verifies the frozen fixture, checks `mzarc dump` against a small mzML fixture, exercises adversarial, lossless, and lossy CLI round trips and exact and lossy mzML archives, and checks that damaged archives and inputs are rejected, all against the stripped binary. It does not require Python or local mzML data.
+The second command runs the tests, and then checks the installed program: round trips, what it prints and refuses, and that every command works on a file larger than the memory it is given. It does not require Python or local mzML data.
 
-The local comparison needs the peers in the [tool notes](tools/README.md), the plotting environment from `bench/setup.sh`, and a local copy of each mzML input; [bench/README.md](bench/README.md#run-it) gives the commands:
+[bench/README.md](bench/README.md#run-it) says how to run the benchmark.
 
-```bash
-bash bench/run.sh --samples 5 ~/Github/data/mzml/PXD075509/15HCD_1.mzML
-```
-
-Repository responsibilities stay narrow:
+What is where:
 
 ```text
-src/         Zig codec and CLI
-test/        Unit, property, malformed-input, fixture, and CLI data
-vendor/      wthecksum crc32, vendored unchanged
+src/         The compressor and the command
+tests/       Tests and their files
 tools/       Smoke test and peer-build commands
-bench/       Benchmark harness, per-input reports and rows, and summary figures
+validation/  Comparison of two mzML files, which the benchmark checks archives with
+bench/       Benchmark: the script that measures, its rows, and the page and figures made from them
 ```
-
-Real-data inputs live outside the repository; the benchmark reads them from `~/Github/data/mzml` unless `MZARC_DATA` names another root.
 
 The Zig source package contains the binary build, its tests, the license, and release notes. Benchmarks, peer binaries, and local development files remain repository-only.
 
@@ -169,12 +133,12 @@ The Zig source package contains the binary build, its tests, the license, and re
 
 Current directions include:
 
-- Finish supported-host memory and release checks before declaring `.mzarc` use-ready.
-- Broaden correctness, performance, and memory checks across acquisition shapes, file sizes, and supported hosts.
-- Keep improving archive size, throughput, and RSS where measurements show a material cost.
-- Explore DIA-specific coding and native vendor-format readers when representative data and stable interfaces justify them.
+- Compress other open formats, MGF and imzML, as well as mzML.
+- A codec for single spectra, in the place of MS-Numpress, for other programs to use as a library.
+- Settle the archive format, so that every later version reads the archives of today.
+- Test on more kinds of files, instruments, and machines.
 
-Concurrency remains outside the current product scope.
+Using several threads is not planned.
 
 ## References
 
@@ -183,6 +147,7 @@ Concurrency remains outside the current product scope.
 - Martens, L. et al. [mzML -- a community standard for mass spectrometry data](https://doi.org/10.1074/mcp.R110.000133). _Molecular & Cellular Proteomics_.
 - Bhamber, R. S. et al. (2020). [mzMLb: a future-proof raw mass spectrometry data format based on standards-compliant mzML and optimized for speed and storage requirements](https://doi.org/10.1021/acs.jproteome.0c00192). _Journal of Proteome Research_.
 - Duda, J. (2013). [Asymmetric numeral systems: entropy coding combining speed of Huffman coding with compression rate of arithmetic coding](https://arxiv.org/abs/1311.2540). _arXiv:1311.2540_.
+- Giesen, F. (2014). [Interleaved entropy coders](https://arxiv.org/abs/1402.3392). _arXiv:1402.3392_.
 - Giesen, F. (2014). [rANS notes](https://fgiesen.wordpress.com/2014/02/02/rans-notes/) and the [ryg_rans reference implementation](https://github.com/rygorous/ryg_rans).
 - [ms-numpress](https://github.com/ms-numpress/ms-numpress) and [MScompress](https://github.com/chrisagrams/mscompress), mass-spectrometry compression peers.
 
@@ -190,7 +155,7 @@ Concurrency remains outside the current product scope.
 
 - [PXD075509](https://www.ebi.ac.uk/pride/archive/projects/PXD075509), the current reference dataset.
 - [Zig](https://ziglang.org), the language used for the codec, CLI, and tests.
-- [zmz](https://github.com/eneskemalergin/zmz), the Zig mzML library behind `mzarc dump`.
+- [zmz](https://github.com/eneskemalergin/zmz), the Zig library that reads mzML for the lossy mode.
 - [zebrac](https://github.com/eneskemalergin/zebrac), the Linux measurement tool used by the reference report.
 
 ## License and acknowledgements
@@ -201,10 +166,10 @@ Concurrency remains outside the current product scope.
 
 - **[rANS and `ryg_rans`](https://github.com/rygorous/ryg_rans)**
   - **Relationship:** Design reference, not vendored code.
-  - **Credit:** Jarek Duda for asymmetric numeral systems and Fabian Giesen for the byte-aligned reference implementation and notes.
+  - **Credit:** Jarek Duda for asymmetric numeral systems and Fabian Giesen for the byte-aligned reference implementation, interleaved rANS, and notes.
   - **Terms:** [`ryg_rans` is released into the public domain](https://github.com/rygorous/ryg_rans/blob/master/LICENSE).
-  - **Logic used:** The reverse-order encoder, state update, and byte-renormalization model behind order-0 rANS.
-  - **How it is used:** `src/rans.zig` implements a local 32-bit rANS codec with 12-bit frequency precision, its own normalized frequency table and wire layout, and mzarc-specific validation.
+  - **Logic used:** The reverse-order encoder, the state update, and interleaved states that share one stream of 16-bit words.
+  - **How it is used:** `src/rans.zig` and `src/rans_avx2.zig` implement 32-bit rANS with 12-bit frequencies, mzarc's own frequency tables and layout, and checks for damaged input: an order-0 coder with 32 states and an order-1 coder with 48 states, whose loops for AVX2 and for one state at a time write the same bytes.
 
 <p align="center">
   <picture>

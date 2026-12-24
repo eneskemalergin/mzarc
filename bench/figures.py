@@ -1,230 +1,389 @@
-"""Shared theme, row reading, and figure output for the benchmark report and summary.
+"""The figures of the benchmark page.
 
-Every figure is drawn twice, once on GitHub's light page color and once on its dark one, and saved
-as a PNG at 200 dpi with a 256-color palette and no dithering: flat charts need few colors, so the
-edges stay crisp and the file stays small. A README shows the pair through `<picture>`, so each
-reader sees the version that matches their theme.
+Each is drawn twice, on GitHub's light page color and on its dark one, as a PNG at 200 dpi with 256
+colors and no dithering: flat charts need few colors, so edges stay crisp and files small. A page shows
+the pair through `<picture>`, so a reader sees the one that fits their theme.
 
-Color carries one meaning: mzarc is the orange accent, every other tool is neutral ink. Marker
-shape carries the archive's contract (circle: the whole document, byte exact; square: spectra
-only; diamond: lossy), and a hollow marker is a parallel run. Every mark also carries a direct
-label, so no reading depends on color alone.
+Color has one meaning in all of them: orange is mzarc, gray every other tool, and blue what a file is made
+of. MScompress is outlined, because the file it gives back is not identical to the original. In the figure on
+threads, a ring stands for four of them.
+
+Everything is laid out in inches on a sheet 10 inches wide. A page shows it at about 85 pixels to the inch,
+so 8.5 points are the smallest text that can still be read.
 """
 
-import csv
 import io
-import math
+import re
 import textwrap
-from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLocator  # noqa: E402
+from matplotlib.patches import Rectangle  # noqa: E402
 from PIL import Image  # noqa: E402
 
-plt.rcParams.update({"font.family": "DejaVu Sans", "svg.hashsalt": "mzarc"})
+from rows import MAIN, MIB, best_general, count, gain, transfer  # noqa: E402
 
-# GitHub's page colors, with the mzarc logo's orange as the accent. The light accent is a darker
-# step of the same hue, so marks hold 3:1 contrast on white; the dark one is the logo's own.
+plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9})
+
 THEMES = {
-    "light": dict(bg="#ffffff", ink="#1f2328", ink2="#59636e", muted="#818b98", grid="#d1d9e0",
-                  accent="#c76f00", peer="#59636e", band="#fff4e0"),
-    "dark": dict(bg="#0d1117", ink="#f0f6fc", ink2="#9198a1", muted="#656c76", grid="#3d444d",
-                 accent="#f7a41d", peer="#9198a1", band="#2a1f0c"),
+    "light": dict(bg="#ffffff", ink="#1f2328", ink2="#59636e", grid="#d1d9e0", track="#f2f5f8", exact="#c76f00",
+                  lossy="#e5a653", peer="#98a3af", text="#0969da", arrays="#b4d2f3"),
+    "dark": dict(bg="#0d1117", ink="#f0f6fc", ink2="#9198a1", grid="#30363d", track="#161c24", exact="#f7a41d",
+                 lossy="#96691f", peer="#6e7985", text="#4493f8", arrays="#254a78"),
 }
-
-# The contract each archive keeps, its marker, and the words a legend uses for it.
-KINDS = {
-    "exact": ("o", "whole document, byte exact"),
-    "spectra": ("s", "spectra only (Dump V1 fields)"),
-    "lossy": ("D", "lossy, within bounds"),
-}
-
-MIB = 1048576
+FILES = {name: f"{k}-{name}" for k, name in enumerate(("overview", "files", "parts", "network", "threads"), 1)}
+DPI = 200
+WIDTH = 10
+MARGIN = 0.12
+NAMES = 1.22  # the column with the names of the tools
+PITCH = 0.215  # one row
+THICK = 0.72 * PITCH  # one bar
 
 
-def read_rows(path, columns):
-    """The rows of one headerless TSV as dicts keyed by `columns`; numbers stay strings."""
-    with open(path, newline="") as f:
-        return [dict(zip(columns, row)) for row in csv.reader(f, delimiter="\t")]
+class Sheet:
+    """A figure with its title. Every place on it is in inches, from the left and from below the title."""
 
+    def __init__(self, theme, title, words, body):
+        self.t = THEMES[theme]
+        lines = textwrap.wrap(words, 148)
+        self.head = 0.52 + 0.18 * len(lines)
+        self.height = self.head + body
+        self.fig = plt.figure(figsize=(WIDTH, self.height), dpi=DPI, facecolor=self.t["bg"])
+        self.words(MARGIN, 0.12 - self.head, title, size=13.5, weight="bold", va="top")
+        self.words(MARGIN, 0.42 - self.head, "\n".join(lines), color="ink2", va="top", linespacing=1.4)
 
-def read_context(path):
-    with open(path, newline="") as f:
-        return {row[0]: row[1] for row in csv.reader(f, delimiter="\t") if row}
+    def words(self, x, y, text, size=9, color="ink", weight="normal", va="baseline", **how):
+        return self.fig.text(x / WIDTH, 1 - (self.head + y) / self.height, text, fontsize=size, color=self.t[color],
+                             fontweight=weight, va=va, **how)
 
+    def small(self, x, y, text, **how):
+        self.words(x, y, text, size=8.6, color="ink2", **how)
 
-# Columns record_row and record_steps_row write in bench/run.sh.
-ROW_COLUMNS = [
-    "method", "threads", "validation", "bytes", "percent",
-    "enc_ms", "enc_iqr", "enc_rate", "enc_rss", "dec_ms", "dec_iqr", "dec_rate", "dec_rss",
-    "enc_mean", "enc_sd", "dec_mean", "dec_sd", "enc_ins", "dec_ins", "input_bytes",
-]
-STEP_COLUMNS = ["step", "input_bytes", "output_bytes", "ms", "iqr", "rate", "rss", "ins"]
-ERROR_COLUMNS = ["method", "mz_error", "log_error", "limit", "arrays"]
+    def group(self, y, name, more=""):
+        """The name of a file above its rows, with a few words on it."""
+        label = self.words(MARGIN, y, name, size=10, weight="bold")
+        wide = label.get_window_extent(self.fig.canvas.get_renderer()).width / self.fig.dpi
+        self.small(MARGIN + wide + 0.10, y, more)
 
+    def tool(self, y, name):
+        self.words(MARGIN + NAMES - 0.08, y, name, weight=weight_of(name), ha="right", va="center")
 
-def load_result(directory):
-    """One run directory: its context and every row file, numbers converted."""
-    d = Path(directory)
-    ctx = read_context(d / "context.tsv")
-    sections = {}
-    for kind in ("exact", "spectra", "lossy"):
-        rows = read_rows(d / f"{kind}.tsv", ROW_COLUMNS)
-        for r in rows:
-            for k in ROW_COLUMNS[3:]:
-                r[k] = float(r[k]) if r[k] != "" else None
-            r["kind"] = kind
-            r["parallel"] = "[P]" in r["method"]
-        sections[kind] = rows
-    steps = read_rows(d / "steps.tsv", STEP_COLUMNS)
-    for r in steps:
-        for k in STEP_COLUMNS[1:]:
-            r[k] = float(r[k]) if r[k] != "" else None
-    errors = read_rows(d / "lossy-errors.tsv", ERROR_COLUMNS)
-    # Peer methods the run could not measure, with the reason; absent in older runs.
-    failed = d / "failures.tsv"
-    ctx["failures"] = read_rows(failed, ["method", "reason"]) if failed.exists() else []
-    return ctx, sections, steps, errors
-
-
-def is_mzarc(method):
-    return method.startswith("mzarc")
-
-
-def short_name(method):
-    """A row's method without the parallel marker, for direct labels."""
-    return method.replace(" [P]", "")
-
-
-def plain_name(method):
-    """A single-threaded row's tool and level, without its thread flag: `zstd -3`, `xz -6`."""
-    for flag in (" --single-thread", " -T1", " -t1", " -p1"):
-        method = method.replace(flag, "")
-    return method
-
-
-def mib(value):
-    return value / MIB
-
-
-def log_axis(axis, unit=""):
-    """Log axis with 1-2-5 ticks: 0.5, 2, 50, 200, 1k."""
-    def fmt(v, _):
-        if v >= 1000:
-            return f"{v / 1000:g}k{unit}"
-        return f"{v:g}{unit}"
-    axis.set_major_locator(LogLocator(base=10, subs=(1.0, 2.0, 5.0)))
-    axis.set_major_formatter(FuncFormatter(fmt))
-    axis.set_minor_formatter(NullFormatter())
-    axis.set_minor_locator(NullLocator())
-
-
-def log_limits(values, pad=1.6):
-    lo, hi = min(values), max(values)
-    return lo / pad, hi * pad
-
-
-def frame(theme, nrows, ncols, width, height, grid="both", sharey=False):
-    """A figure with the theme's page color, recessive spines, and a light major grid."""
-    t = THEMES[theme]
-    fig, axes = plt.subplots(nrows, ncols, figsize=(width, height), squeeze=False, sharey=sharey)
-    fig.patch.set_facecolor(t["bg"])
-    for ax in axes.flat:
-        ax.set_facecolor(t["bg"])
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
-        for side in ("left", "bottom"):
-            ax.spines[side].set_color(t["muted"])
-            ax.spines[side].set_linewidth(0.8)
-        ax.tick_params(colors=t["ink2"], labelsize=8.5, length=3, width=0.7)
-        if grid:
-            ax.grid(True, axis=grid, which="major", color=t["grid"], linewidth=0.6, alpha=0.8)
+    def axes(self, x, y, width, height, spines=()):
+        """Axes with no ticks and only the spines named."""
+        place = [x / WIDTH, 1 - (self.head + y + height) / self.height, width / WIDTH, height / self.height]
+        ax = self.fig.add_axes(place)
+        ax.set_facecolor("none")
+        for side, spine in ax.spines.items():
+            spine.set_visible(side in spines)
+            spine.set_color(self.t["grid"])
+        ax.tick_params(length=0, labelsize=8.5, labelcolor=self.t["ink2"], pad=5)
+        ax.set_xticks([])
+        ax.set_yticks([])
         ax.set_axisbelow(True)
-    return fig, axes
+        return ax
+
+    def grid(self, ax, axis):
+        ax.minorticks_off()
+        ax.grid(True, axis=axis, color=self.t["grid"], linewidth=0.6)
+
+    def beside(self, ax, x, y, text, gap=4, color=None, **how):
+        """Words at the end of a bar, or inside it with a negative gap."""
+        ax.annotate(text, (x, y), xytext=(gap, 0), textcoords="offset points", ha="left" if gap > 0 else "right",
+                    va="center", fontsize=8.7, color=color or self.t["ink"], **how)
+
+    def mark(self, x, y, shape, color, outlined=False):
+        """A small bar or marker in front of words at `y`. Returns where the words start."""
+        across, up = x / WIDTH, 1 - (self.head + y) / self.height
+        face = self.t["bg" if outlined else color]
+        if shape == "bar":
+            self.fig.add_artist(Rectangle((across, up - 0.05 / self.height), 0.18 / WIDTH, 0.10 / self.height, facecolor=face,
+                                          edgecolor=self.t[color], linewidth=1.1))
+            return x + 0.25
+        self.fig.add_artist(Line2D([across + 0.06 / WIDTH], [up], marker=shape, markersize=7, markerfacecolor=face,
+                                   markeredgecolor=self.t[color], markeredgewidth=1.4))
+        return x + 0.18
+
+    def key(self, y, *lines):
+        """What the marks stand for: lines of (mark or None, words), with what stands in parentheses in gray."""
+        for k, line in enumerate(lines):
+            x, middle = MARGIN, y + 0.20 * k
+            for mark, words in line:
+                x = self.mark(x, middle, *mark) if mark else x
+                for part in filter(None, re.split(r"(\([^)]*\))", words)):
+                    text = self.words(x, middle, part, size=8.7, color="ink2" if part[0] == "(" else "ink", va="center")
+                    x += self.length(text)
+                x += 0.30
+
+    def length(self, text):
+        """The inches from the start of some words to where the next ones go, with the spaces at their end."""
+        renderer, words = self.fig.canvas.get_renderer(), text.get_text()
+        wide = []
+        for shown in (words + "|", "|"):
+            text.set_text(shown)
+            wide.append(text.get_window_extent(renderer).width)
+        text.set_text(words)
+        return (wide[0] - wide[1]) / self.fig.dpi
+
+    def png(self):
+        drawn, small = io.BytesIO(), io.BytesIO()
+        self.fig.savefig(drawn, format="png", dpi=DPI, facecolor=self.t["bg"])
+        plt.close(self.fig)
+        image = Image.open(drawn).convert("RGB")
+        image = image.quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        image.save(small, format="png", optimize=True)
+        return small.getvalue()
 
 
-def panel_title(ax, text, theme):
-    ax.set_title(text, loc="left", fontsize=10.5, fontweight="bold", color=THEMES[theme]["ink"], pad=8)
+# --- What they share ---
+
+def color_of(name):
+    return {"mzarc exact": "exact", "mzarc lossy": "lossy"}.get(name, "peer")
 
 
-def axis_label(ax, theme, x=None, y=None):
-    t = THEMES[theme]
-    if x:
-        ax.set_xlabel(x, fontsize=9, color=t["ink2"], labelpad=6)
-    if y:
-        ax.set_ylabel(y, fontsize=9, color=t["ink2"], labelpad=6)
+def weight_of(name):
+    return "bold" if name.startswith("mzarc") else "normal"
 
 
-def mark(ax, x, y, method, kind, theme, size=8.5, zorder=4):
-    """One measured row: shape by contract, accent for mzarc, hollow for a parallel run."""
-    t = THEMES[theme]
-    color = t["accent"] if is_mzarc(method) else t["peer"]
-    hollow = "[P]" in method
-    ax.plot(x, y, KINDS[kind][0], markersize=size * (1.15 if is_mzarc(method) else 1),
-            markerfacecolor="none" if hollow else color, markeredgecolor=color,
-            markeredgewidth=1.5, linestyle="none", zorder=zorder + (1 if is_mzarc(method) else 0))
+def number(v):
+    return f"{v:,.0f}" if v >= 10 else f"{v:.1f}"
 
 
-def legend_handles(theme, kinds, parallel=True):
-    t = THEMES[theme]
-    out = [Line2D([], [], marker="o", linestyle="none", markersize=8, markerfacecolor=t["accent"],
-                  markeredgecolor=t["accent"], label="mzarc")]
-    out.append(Line2D([], [], marker="o", linestyle="none", markersize=7.5, markerfacecolor=t["peer"],
-                      markeredgecolor=t["peer"], label="other tools"))
-    for kind in kinds:
-        shape, words = KINDS[kind]
-        out.append(Line2D([], [], marker=shape, linestyle="none", markersize=7, markerfacecolor="none",
-                          markeredgecolor=t["ink2"], markeredgewidth=1.2, label=words))
-    if parallel:
-        out.append(Line2D([], [], marker="o", linestyle="none", markersize=7, markerfacecolor="none",
-                          markeredgecolor=t["peer"], markeredgewidth=1.5, label="hollow: parallel run [P]"))
-    return out
+def mark_of(name, shape):
+    """How a tool is drawn: the shape, its color, and whether it is outlined."""
+    return "D" if name == "mzarc lossy" else shape, color_of(name), name == "MScompress"
 
 
-def finish(fig, path_stem, theme, title, subtitle, handles=None, ncol=None):
-    """Title and italic note on top, legend centered below, then the theme's PNG."""
-    t = THEMES[theme]
-    fig.tight_layout(h_pad=1.8, w_pad=2.2)
-    boxes = [ax.get_tightbbox() for ax in fig.axes]
-    fh = fig.bbox.height
-    top = max(b.y1 for b in boxes) / fh
-    bottom = min(b.y0 for b in boxes) / fh
-    inch = 1 / fig.get_figheight()
-    lines = textwrap.wrap(subtitle, int(fig.get_figwidth() * 15))
-    fig.text(0.5, top + 0.16 * inch, "\n".join(lines), ha="center", va="bottom", fontsize=9, color=t["ink2"],
-             style="italic", linespacing=1.45)
-    fig.text(0.5, top + (0.26 + 0.2 * len(lines)) * inch, title, ha="center", va="bottom", fontsize=13,
-             color=t["ink"], fontweight="bold")
-    if handles:
-        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, bottom - 0.08 * inch),
-                   ncol=ncol or len(handles), frameon=False, fontsize=9, labelcolor=t["ink"],
-                   handlelength=1.4, columnspacing=1.6, borderaxespad=0, handletextpad=0.5)
-    path = Path(f"{path_stem}-{theme}.png")
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=200, facecolor=t["bg"], bbox_inches="tight", pad_inches=0.2)
-    image = Image.open(buf).convert("RGB").quantize(256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    part = path.with_suffix(".png.part")
-    image.save(part, format="png", optimize=True)
-    part.replace(path)
-    plt.close(fig)
+def named(files, name):
+    """A tool with its version, as `zstd -3 (v1.6.0)`."""
+    version = next(f["tools"][name]["version"] for f in files if name in f["tools"])
+    return f"{name} (v{version.split()[-1]})"
 
 
-def picture(stem, alt, prefix=""):
-    """The `<picture>` block that shows a figure pair in the reader's theme."""
-    return "\n".join([
-        '<p align="center">',
-        "  <picture>",
-        f'    <source media="(prefers-color-scheme: dark)" srcset="{prefix}{stem}-dark.png">',
-        f'    <source media="(prefers-color-scheme: light)" srcset="{prefix}{stem}-light.png">',
-        f'    <img src="{prefix}{stem}-light.png" alt="{alt}" width="100%">',
-        "  </picture>",
-        "</p>",
-    ])
+def rows_of(files, tools, group):
+    """Where each file starts and where the middle of each tool's row is, below one another, and the inches they take."""
+    tall = group + PITCH * len(tools)
+    tops = [(file, g * tall) for g, file in enumerate(files)]
+    rows = [(file, name, top + group + PITCH * (k + 0.5)) for file, top in tops for k, name in enumerate(tools)]
+    return tops, rows, tall * len(files)
 
 
-def gmean(values):
-    return math.exp(sum(math.log(v) for v in values) / len(values))
+# --- The figures ---
+
+def overview(files, theme):
+    """Size, speed, and memory of every tool on the timed files."""
+    group, top = 0.40, 0.46
+    tops, rows, total = rows_of(files, MAIN, group)
+    sheet = Sheet(theme, "Size, speed, and memory" + (f" on {count(len(files))} mzML files" if len(files) > 1 else ""),
+                  "Each tool compressed a file and decompressed it again, on one thread. mzarc exact, zstd, gzip, and xz give back the "
+                  "identical file. mzarc lossy rounds the peaks slightly. MScompress (outlined) keeps every value, but its file is not "
+                  "identical.",
+                  top + total + 0.42)
+    t, x = sheet.t, MARGIN + NAMES
+    for head, unit, key, width in (("Size", "% of the mzML, lower is better", "percent", 2.06),
+                                   ("Compress", "MiB/s, higher is better", "encode_rate", 1.88),
+                                   ("Decompress", "MiB/s, higher is better", "decode_rate", 1.88),
+                                   ("Memory", "peak MiB, lower is better", "memory", 1.88)):
+        share = key == "percent"
+        ax = sheet.axes(x, top, width, total)
+        ax.set_xlim(0, 100 if share else 1.3 * max(f["tools"][n][key] for f, n, _ in rows if n in f["tools"]))
+        ax.set_ylim(total, 0)
+        sheet.words(x, 0.20, head, size=10.5, weight="bold")
+        sheet.small(x, 0.38, unit)
+        for file, name, y in rows:
+            if share:
+                ax.barh(y, 100, THICK, color=t["track"], zorder=1)
+            if name not in file["tools"]:
+                sheet.beside(ax, 0, y, "fails", color=t["ink2"])
+                continue
+            value, color = file["tools"][name][key], t[color_of(name)]
+            outlined = name == "MScompress"
+            ax.barh(y, value, THICK, facecolor=t["bg"] if outlined else color, edgecolor=color, linewidth=1.1 * outlined, zorder=2)
+            sheet.beside(ax, value, y, f"{value:.1f}%" if share else number(value), fontweight=weight_of(name))
+        x += width + 0.27
+    for file, y in tops:
+        words = [f"file of {file['size'] / MIB:,.0f} MiB", file["about"], f"{int(file['spectra']):,} spectra"]
+        sheet.group(top + y + group - 0.10, file["label"], ", ".join(w for w in words if w != "-"))
+    for _, name, y in rows:
+        sheet.tool(top + y, name)
+    sheet.key(top + total + 0.26, [(None, named(files, n)) for n in MAIN if any(n in f["tools"] for f in files)])
+    return sheet.png()
+
+
+def many_files(files, theme):
+    """The size of the archives on every file."""
+    groups = [("Peaks stored uncompressed", [f for f in files if f["arrays"] == "plain"]),
+              ("Peaks stored with zlib (usual)", [f for f in files if f["arrays"] != "plain"])]
+    pitch, group, names, right = 0.235, 0.38, 2.92, 0.86
+    total = sum(group + pitch * len(g) for _, g in groups) + 0.05
+    sheet = Sheet(theme, f"Archive size on {len(files)} mzML files", "The files are from different instruments and methods. The "
+                  "percentages on the right compare mzarc exact with the smallest of zstd, gzip, and xz: 20% smaller means 80 MiB instead "
+                  "of 100.", total + 0.96)
+    t, x, width = sheet.t, MARGIN + names, WIDTH - 2 * MARGIN - names - right
+    ax = sheet.axes(x, 0, width, total, spines=("bottom",))
+    most = 10 * np.ceil(max(f["tools"][n]["percent"] for f in files for n in MAIN if n in f["tools"]) / 10)
+    ax.set_xlim(0, most)
+    ax.set_ylim(total, 0)
+    ax.set_xticks(np.arange(0, most + 1, 10), [f"{v:.0f}%" for v in np.arange(0, most + 1, 10)])
+    sheet.grid(ax, "x")
+    sheet.small(x + width / 2, total + 0.40, "archive size, % of the mzML, lower is better", ha="center")
+    sheet.small(WIDTH - MARGIN, group - 0.26, "mzarc exact", ha="right")
+    sheet.small(WIDTH - MARGIN, group - 0.11, "smaller by", ha="right")
+    ring = dict(markeredgecolor=t["bg"], markeredgewidth=0.9, linestyle="none")
+    y = 0
+    for words, members in groups:
+        sheet.words(MARGIN, y + group - 0.11, words, size=9.5, weight="bold")
+        y += group + pitch / 2
+        for file in sorted(members, key=lambda f: f["tools"]["mzarc exact"]["percent"]):
+            at = {name: row["percent"] for name, row in file["tools"].items()}
+            general = best_general(file)[1]["percent"]
+            shown = [at["mzarc lossy"], general, at.get("MScompress", general)]
+            ax.hlines(y, min(shown), max(shown), color=t["grid"], linewidth=2.2, zorder=2)
+            if "MScompress" in at:
+                ax.plot(at["MScompress"], y, "s", markersize=6.3, markerfacecolor=t["bg"], markeredgecolor=t["peer"],
+                        markeredgewidth=1.4, zorder=3)
+            else:
+                sheet.beside(ax, max(shown), y, "MScompress fails", gap=9, color=t["ink2"])
+            ax.plot(general, y, "o", markersize=7.6, color=t["peer"], zorder=4, **ring)
+            ax.plot(at["mzarc exact"], y, "o", markersize=8.8, color=t["exact"], zorder=5, **ring)
+            ax.plot(at["mzarc lossy"], y, "D", markersize=5.8, color=t["lossy"], zorder=6, **ring)
+            name = file["about"] + (f" ({file['label']})" if file["timed"] else "")
+            sheet.words(x - 0.10, y, name, size=8.8, ha="right", va="center")
+            sheet.words(WIDTH - MARGIN, y, f"{gain(file):.1f}%", size=8.8, weight="bold", ha="right", va="center")
+            y += pitch
+        y -= pitch / 2
+    general = ("o", "peer"), f"smallest of {named(files, 'zstd -3')}, {named(files, 'gzip -6')}, and {named(files, 'xz -6')}"
+    own = [(mark_of(n, "o"), named(files, n)) for n in ("mzarc exact", "mzarc lossy")]
+    sheet.key(total + 0.62, own + [(mark_of("MScompress", "s"), named(files, "MScompress"))], [general])
+    return sheet.png()
+
+
+def parts(files, theme):
+    """What a file and its archives are made of."""
+    group, kinds = 0.38, {"mzML": "mzml", "mzarc exact": "exact", "mzarc lossy": "lossy"}
+    tops, rows, total = rows_of(files, list(kinds), group)
+    sheet = Sheet(theme, "What takes the space in an mzML and in its archives", "An mzML is XML text around blocks of peak data. mzarc "
+                  "shrinks the text to almost nothing. Peak data stored with zlib is compressed already: mzarc exact only drops its Base64 "
+                  "encoding, which is a quarter of it. mzarc lossy rounds the values and compresses them again.", total + 0.40)
+    t = sheet.t
+    ax = sheet.axes(MARGIN + NAMES, 0, WIDTH - 2 * MARGIN - NAMES, total)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(total, 0)
+    for file, y in tops:
+        arrays = "peaks stored uncompressed" if file["arrays"] == "plain" else "peaks stored with zlib"
+        name = file["label"] if file["timed"] else file["about"]
+        sheet.group(y + group - 0.10, name, f"{file['size'] / MIB:,.0f} MiB, {arrays}")
+    for file, name, y in rows:
+        whole = 100 if name == "mzML" else file["tools"][name]["percent"]
+        arrays = 100 * int(file[f"{kinds[name]}_array_bytes"]) / file["size"]
+        text = whole - arrays
+        ax.barh(y, text, THICK, color=t["text"], linewidth=0)
+        ax.barh(y, arrays, THICK, left=text, color=t["arrays"], linewidth=0)
+        sheet.tool(y, name)
+        if name != "mzML":
+            sheet.beside(ax, whole, y, f"{whole:.1f}%", fontweight="bold")
+            continue
+        sheet.beside(ax, 100, y, f"{arrays:.0f}% peak data", gap=-5)
+        if text > 20:
+            sheet.beside(ax, 0, y, f"{text:.0f}% XML text", gap=5, color=t["bg"])
+    sheet.key(total + 0.22, [(("bar", "text"), "XML text"), (("bar", "arrays"), "peak data: m/z, intensity, and other arrays"),
+                             (None, named(files, "mzarc exact").replace(" exact", ""))])
+    return sheet.png()
+
+
+def network(files, theme):
+    """When compressing takes less time than sending the file as it is."""
+    left, label, gap, top, height = 0.86, 0.95, 0.10, 0.40, 3.0
+    sheet = Sheet(theme, "When compressing a file before sending it saves time", "Total time to compress a file, send it, and decompress "
+                  "it, compared with sending the mzML as it is (dashed line). Where a tool's line is left of the dashed one, compressing "
+                  "is faster at that connection speed.", top + height + 0.86)
+    t = sheet.t
+    width = (WIDTH - 2 * MARGIN - left - gap * (len(files) - 1)) / len(files) - label
+    speeds = np.logspace(7, 10, 300)  # bits per second
+    ticks = {1e7: "10 Mbit/s", 1e8: "100 Mbit/s", 1e9: "1 Gbit/s", 1e10: "10 Gbit/s"}
+    for g, file in enumerate(files):
+        x = MARGIN + left + g * (width + label + gap)
+        ax = sheet.axes(x, top, width, height, spines=("bottom",))
+        ax.set_yscale("log")
+        ax.set_ylim(1e7, 1e10)
+        ax.set_xlim(0, 150)
+        ax.set_yticks(list(ticks), ticks.values() if g == 0 else [""] * len(ticks))
+        ax.set_xticks([0, 50, 100, 150], ["0%", "50%", "100%", "150%"])
+        sheet.grid(ax, "y")
+        ax.axvspan(0, 100, color=t["track"], zorder=0)
+        ax.axvline(100, color=t["ink2"], linewidth=1.2, linestyle=(0, (5, 3)), zorder=3)
+        sheet.words(x, 0.26, file["label"], size=10, weight="bold")
+        ends = []
+        for name in (n for n in MAIN if n in file["tools"]):
+            share = np.array([100 * transfer(file, name, speed / 8) for speed in speeds])
+            own = name.startswith("mzarc")
+            ax.plot(share, speeds, color=t[color_of(name)], linewidth=2.4 if own else 1.5, zorder=4 + own + (name == "mzarc exact"),
+                    linestyle=(0, (1.2, 1.2)) if name == "MScompress" else "-", solid_capstyle="round")
+            ends.append((top + height * (10 - np.interp(150, share, np.log10(speeds))) / 3, name))
+        y = 0
+        for end, name in sorted(ends):
+            y = max(end, y + 0.155)
+            sheet.words(x + width + 0.06, y, name, size=8.5, weight=weight_of(name), va="center")
+    sheet.small(MARGIN, 0.11, "connection")
+    sheet.small(MARGIN, 0.26, "speed")
+    sheet.small(MARGIN + left, top + height + 0.40, "total time, % of the time to send the mzML as it is, lower is better")
+    sheet.key(top + height + 0.68, [(None, named(files, n)) for n in MAIN])
+    return sheet.png()
+
+
+def threads(files, theme):
+    """What four threads change for the tools that can use them."""
+    group, top, space, room = 0.40, 0.46, 0.30, 0.36
+    tools = ["mzarc exact", "mzarc lossy", "zstd -3", "pigz -6", "xz -6", "MScompress"]
+    tops, rows, total = rows_of(files, tools, group)
+    total += 0.05
+    sheet = Sheet(theme, "What four threads change", "The number at the right of each row compares four threads with one: 2.8x is 2.8 "
+                  "times the speed, or 2.8 times the memory. mzarc always uses one thread. pigz is a gzip that can use several.",
+                  top + total + 0.78)
+    t = sheet.t
+    width = (WIDTH - 2 * MARGIN - NAMES - space * 2) / 3
+    for c, (head, unit, key) in enumerate((("Compress", "MiB/s, higher is better", "encode_rate"),
+                                           ("Decompress", "MiB/s, higher is better", "decode_rate"),
+                                           ("Memory", "peak MiB, lower is better", "memory"))):
+        x = MARGIN + NAMES + c * (width + space)
+        ax = sheet.axes(x, top, width - room, total, spines=("bottom",))
+        values = [f[where][n][key] for f in files for where in ("tools", "four") for n in tools if n in f[where]]
+        low, high = min(values) / 1.25, max(values) * 1.15
+        ax.set_xscale("log")
+        ax.set_xlim(low, high)
+        ax.set_ylim(total, 0)
+        marks = [v for v in (1, 10, 100, 1000) if low <= v <= high]
+        ax.set_xticks(marks, [f"{v:,}" for v in marks])
+        sheet.grid(ax, "x")
+        sheet.words(x, 0.20, head, size=10.5, weight="bold")
+        sheet.small(x, 0.38, unit)
+        sheet.small(x + width, 0.38, "change", ha="right")
+        for file, name, y in (r for r in rows if r[1] in r[0]["tools"]):
+            one, color = file["tools"][name][key], t[color_of(name)]
+            ax.plot(one, y, "D" if name == "mzarc lossy" else "o", markersize=6.6, color=color, zorder=4, clip_on=False)
+            if name in file["four"]:
+                four = file["four"][name][key]
+                ax.plot([one, four], [y, y], color=color, linewidth=1.4, zorder=2)
+                ax.plot(four, y, "o", markersize=8, markerfacecolor=t["bg"], markeredgecolor=color, markeredgewidth=1.6,
+                        zorder=3, clip_on=False)
+                sheet.words(x + width, top + y, f"{four / one:.1f}x", size=8.7, ha="right", va="center")
+    for file, y in tops:
+        sheet.group(top + y + group - 0.10, file["label"])
+    for _, name, y in rows:
+        sheet.tool(top + y, name)
+    marks = [(("o", "peer"), "one thread"), (("o", "peer", True), "four threads")]
+    sheet.key(top + total + 0.44, marks, [(None, named(files, n)) for n in tools])
+    return sheet.png()
+
+
+def draw_all(files):
+    """The bytes of every PNG by its name. The figure on what files are made of adds one whose arrays are not compressed."""
+    timed = [f for f in files if f["timed"]]
+    plain = [f for f in files if f["arrays"] == "plain" and int(f["spectra"])]
+    contrast = [max(plain, key=gain)] if plain else []
+    plan = {"overview": (overview, timed), "files": (many_files, files), "parts": (parts, timed + contrast),
+            "network": (network, timed), "threads": (threads, timed)}
+    return {f"{FILES[name]}-{theme}.png": draw(shown, theme) for name, (draw, shown) in plan.items() for theme in THEMES}

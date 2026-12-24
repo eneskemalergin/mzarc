@@ -2,11 +2,50 @@
 
 # Changelog
 
-All notable changes to mzarc are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Each version starts with a short release summary, followed by user-visible changes grouped by area.
+All notable changes to mzarc are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/). Until 1.0, any version may change the commands and the archive format.
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-04
+## [0.6.0] - 2026-12-15
+
+mzarc is a file compressor and nothing else: the second way in, through Dump V1 files, is gone. Exact archives are the same as in 0.5.0, and take less time and memory. Lossy archives are smaller on most files and keep the intensities more exactly.
+
+Three changes need action:
+
+- **Restore older archives with the version that wrote them.** This version reads its own archives and the exact ones of 0.5.0. It refuses lossy archives of earlier versions, exact archives from before 0.5.0, and archives of Dump V1 files, with the error `ArchiveFromEarlierVersion`.
+- **Compare files with [mzDiff](https://github.com/eneskemalergin/mzDiff) in place of `validate`.** `validate` compared two Dump V1 files. mzDiff compares the mzML files themselves and shows what differs.
+- **Adapt scripts that read what the commands print.** All three commands print `mode`, `archive bytes`, and `document bytes` now. `encode` called the last line `source bytes`, and `decode` called it `output bytes`. The first line of both, with the names of the two files, is gone. So are `file`, `kind`, `codec`, and `stream bytes` in the text of `inspect`. Its JSON still has `file`, but not the other three.
+
+### Added
+
+- **Version** (`mzarc --version`): the program says which version it is.
+
+### Changed
+
+- **Lossy archives** (`encode --lossy`):
+  - They are smaller on most files. Before, the archive of a file with few peaks could be larger than the exact one.
+  - An intensity changes by at most 0.025% and keeps its sign. Before, the limit depended on the largest value of its array and was wider. The limit for m/z is the same.
+  - Ion mobility, chromatograms, and all other arrays in zlib take less space too. They come back with the same values, and with new zlib data.
+  - An array that cannot be decoded, a wrong index, and a wrong checksum no longer stop the command. The array and the index stay as they are, and the restored file gets a checksum that fits.
+- **Speed and memory** (`encode`, `decode`): both modes are faster, above all on CPUs without AVX2. The exact mode needs less memory, and the lossy mode needs several times as much as before.
+- **Command line**:
+  - `encode` takes a file of any name. Before, it took one that does not end in `.mzML` for a Dump V1 file.
+  - Options can stand before the file as well as after it, and `--help` works after a command too.
+  - An error says in words what is wrong, and names the file that it is about, whether that is the input or the output.
+  - mzarc ends with status 1 when it gets no command.
+- **Existing outputs** (`encode`, `decode`): the old file stays in place until the new one is complete, even when the command is killed. On btrfs and ext4, replacing a file takes longer because of that.
+- **Program size**: the program is less than half as large.
+
+### Removed
+
+- **Dump V1** (`dump`, `dump-inspect`, `validate`, `validate-adversarial`): these commands are gone. `encode` stores a Dump V1 file like any other file now, without knowing what is in it. The options that only served them went too: `--intensity-quant`, `--mz-rans-min-gain`, `--intensity-rans-min-gain`, `--verbose-blocks`, `--verbose-timing`, and `--blocks`.
+- **Build option** (`-Dexact-v3`): there is only one kind of program. It uses AVX2 on CPUs that have it.
+
+### Fixed
+
+- **Interrupted commands** (`encode`, `decode`): Ctrl-C deletes the unfinished output. Before, it stayed in the folder, under a name of 16 letters and digits.
+
+## [0.5.0] - 2026-12-05
 
 This release gives exact mzML archives a new codec: a stream of blocks that splits the document's text, numbers, and arrays and codes each with what suits it, in one pass with memory bounded by the block size. On 19 test documents its archives are smaller than every gzip, zstd, and xz setting tried. It also moves to zmz 0.2.0 with zipir 0.5.0, adopts mzArc's logo, and measures every benchmark method from the mzML file. Exact archives written by earlier versions still decode; Dump V1 and its archives are unchanged.
 
@@ -15,11 +54,12 @@ This release gives exact mzML archives a new codec: a stream of blocks that spli
 - **Dependencies:**
   - Builds on zmz 0.2.0 with zipir 0.5.0 (were 0.1.1 and 0.3.1). Dump V1 output, Dump V1 archives, and every restored document are unchanged. `NOTICE` follows zmz's: zipir's libdeflate notice now covers its Huffman loop, and the libzstd notice is added for zipir's zstd code, which mzarc does not call yet.
 - **mzML archives:**
-  - Exact mzML archives use a new codec (codec 2 in the header): the document streams through in 512 KiB blocks, numbers in the XML go to per-slot columns, canonical Base64 arrays leave the text as bytes and are split into byte planes, delta or decimal streams, repeated arrays become references, and every chunk is coded with the smallest of raw deflate and order-0 or order-1 rANS. On 19 test documents of 3 MB to 606 MB the archives are 1.4% to 31% smaller than `xz -6`'s and smaller than every gzip, zstd, and xz setting tried (up to `zstd -19 --long` and `xz -9e`), and peak memory follows the block size, not the file: 3 to 6 MB to decode and 5 to 15 MB to encode. Archives written by earlier versions still decode. On x86-64, a release build carries a second copy of the codec built for x86-64-v3 (AVX2) and uses it on CPUs that support it; both copies write the same archive bytes, as does the aarch64 build.
+  - Exact mzML archives use a new codec (codec 2 in the header): the document streams through in 512 KiB blocks, numbers in the XML go to per-slot columns, canonical Base64 arrays leave the text as bytes and are split into byte planes, delta or decimal streams, repeated arrays become references, and every chunk is coded with the smallest of raw deflate and order-0 or order-1 rANS. On 19 test documents of 3 MB to 606 MB the archives are 1.4% to 31% smaller than `xz -6`'s and smaller than every gzip, zstd, and xz setting tried (up to `zstd -19 --long` and `xz -9e`), and peak memory follows the block size, not the file or its arrays: 2.3 to 4.0 MiB to decode and 4.0 to 7.8 MiB to encode those documents. Decode checks each block against fixed limits before it allocates for it, so a crafted archive cannot take it past a few tens of MiB. Archives written by earlier versions still decode. On x86-64, a release build carries a second copy of the codec built for x86-64-v3 (AVX2) and uses it on CPUs that support it; both copies write the same archive bytes, as does the aarch64 build. `-Dexact-v3=false` leaves the second copy out, for a binary of 1.1 MB instead of 1.9 MB.
   - Lossy mzML archives are compressed with zipir's `even` preset instead of `dense`. Archive bytes change; the restored documents do not.
+  - `decode` and `inspect` stop as soon as an mzML archive runs past the length its header declares (`StreamLengthMismatch`). The lengths used to be compared at the end, after a small damaged or crafted archive could have written far more than it declares.
 - **Commands:**
   - `inspect` reports a document archive's codec (`codec:` and `"codec"`).
-  - A command that writes over an existing file moves the old file aside before putting the new one in place, instead of renaming over it, which made btrfs and ext4 write the whole new file out before the rename returned: decoding a 79 MB document over an earlier output takes a third less time. A failed command still leaves the destination as it was.
+  - A command that writes over an existing file moves the old file aside before putting the new one in place, instead of renaming over it, which made btrfs and ext4 write the whole new file out before the rename returned: decoding a 79 MB document over an earlier output takes a third less time. A failed command still leaves the destination as it was. A command killed between the two steps leaves the old file next to the destination, under a name of 16 hexadecimal digits.
 - **Repository:**
   - Replaces the README logo with mzArc's mark from the data utilities' family: an archive box cinched by an amber strap, a mass spectrum on its front, standing on the family's feet with the Zig Z. The divider becomes the family's chain of XML elements, set after the header and before the haiku. `assets/` also carries the wide header (`alt/`) and the social card. `NOTICE` names every file in `assets/` as adapting the Zig logo (CC BY-SA 4.0).
 - **Benchmarking:**
@@ -31,6 +71,8 @@ This release gives exact mzML archives a new codec: a stream of blocks that spli
 
 - **Lossy mzML archives:**
   - Keep an array exact when a CDATA section holds its whole Base64 text; the restored document used to lose the section's closing `]]>`.
+  - `encode --lossy` names the spectrum and the array it cannot decode, as `dump` does, instead of the error alone.
+  - `encode --lossy` refuses a file whose document is not mzML (`NotMzml`). It used to archive any well-formed XML file. Exact archives still store any file.
 
 ## [0.4.1] - 2026-11-23
 
@@ -401,6 +443,7 @@ The initial prototype bootstraps mzarc as a Zig codec experiment with Python mzM
 - **Project:**
   - Adds the Zig build, initial codec skeleton, and mzML-to-dump converter.
 
+[0.6.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.6.0
 [0.5.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.5.0
 [0.4.1]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/eneskemalergin/mzarc/releases/tag/v0.4.0

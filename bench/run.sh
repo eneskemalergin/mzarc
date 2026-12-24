@@ -1,940 +1,374 @@
 #!/usr/bin/env bash
+# Measures mzarc and the tools people use to shrink mzML files.
+#
+#   bench/run.sh [--peers] [--version N]             every file of bench/inputs.tsv
+#   bench/run.sh [--peers] [--samples N] FILE.mzML   one file of your own
+#   bench/run.sh --check                             the harness itself, and whether the page fits the rows
+#
+# The first form checks every method on every file, and times those that inputs.tsv gives a number of
+# runs. When all of them are done, their rows go to bench/results, and bench/report.py makes the page
+# from them. The second form writes the rows and a report on one file, with 5 timed runs or --samples of
+# them, to --output DIR or a new directory below tmp/bench/runs.
+#
+# mzarc is measured every time, and so is zstd, its closest rival, because only times of one run compare
+# well. The rows of the other tools are used again, because neither they nor the files change, and some of
+# them take minutes. Each is kept below tmp/bench/cache as soon as it is measured, so a run that is stopped
+# loses none, and in bench/results once a run is complete. --peers measures them anew.
+#
+# The page names a version of mzarc and not a commit. Between two releases, --version says which one the
+# build is for. bench/results/files.tsv has the commit.
 
 set -euo pipefail
 
 usage() {
-    cat <<'EOF'
-Usage: bench/run.sh [options] input.mzML
-       bench/run.sh --check
-
-Options:
-  --output DIR    New result directory under tmp/bench/runs by default.
-  --threads N     Fixed parallel worker count (default: 4).
-  --samples N     Exact zebrac sample count per operation, 1 to 10000 (default: 5).
-  --sanity        Label parser-example output as a sanity check.
-  --check         Run the focused local harness checks.
-  -h, --help      Show this help.
-
-Environment:
-  MZARC_DATA      Local data root (default: ~/Github/data/mzml).
-EOF
+    sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
 }
 
-repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-data_root=${MZARC_DATA:-$HOME/Github/data/mzml}
-
-# Removes a scratch tree this script created without a recursive delete: plain files at most
-# three levels deep, then the emptied directories. rmdir refuses anything left unexpected.
-remove_scratch() {
-    local root=$1 entry
-    if [[ -z "$root" || ! -d "$root" ]]; then
-        return 0
-    fi
-    for entry in "$root"/*/*/* "$root"/*/* "$root"/*; do
-        if [[ -f "$entry" || -L "$entry" ]]; then
-            rm -f -- "$entry"
-        fi
-    done
-    for entry in "$root"/*/*/ "$root"/*/; do
-        if [[ -d "$entry" ]]; then
-            rmdir -- "$entry"
-        fi
-    done
-    rmdir -- "$root"
-}
-
-run_checks() {
-    local self="$repo_root/bench/run.sh"
-    local tiny="$data_root/examples/tiny.pwiz.1.1.mzML"
-    local output report_text rows real_cmp
-    benchmark_check_root=$(mktemp -d "${TMPDIR:-/var/tmp}/mzarc-benchmark-check.XXXXXX")
-    trap 'remove_scratch "${benchmark_check_root:-}"' EXIT
-
-    unset MZARC_BENCH_CHECKING MZARC_BENCH_ZEBRAC MZARC_BENCH_MSCOMPRESS
-
-    fail() {
-        echo "FAIL benchmark check: $1" >&2
-        exit 1
-    }
-
-    expect_failure() {
-        local label=$1
-        local expected=$2
-        shift 2
-
-        if output=$("$@" 2>&1); then
-            fail "$label accepted an invalid run"
-        fi
-        if [[ "$output" != *"$expected"* ]]; then
-            printf '%s\n' "$output" >&2
-            fail "$label returned the wrong diagnostic"
-        fi
-        echo "PASS benchmark check: $label"
-    }
-
-    [[ -f "$tiny" ]] || fail "missing parser fixture: $tiny"
-    expect_failure 'missing input' 'Usage:' bash "$self"
-    expect_failure 'unknown option' 'unknown option' bash "$self" --unknown
-    expect_failure 'multiple inputs' 'only one mzML input' bash "$self" "$tiny" "$tiny"
-    expect_failure 'invalid thread count' '--threads must be a positive integer' \
-        bash "$self" --threads 0 --sanity "$tiny"
-    expect_failure 'excessive sample count' "10000-sample cap" \
-        bash "$self" --samples 10001 --sanity "$tiny"
-    expect_failure 'parser fixture benchmark' 'parser examples are sanity inputs' \
-        bash "$self" "$tiny"
-
-    mkdir "$benchmark_check_root/existing"
-    printf 'keep\n' >"$benchmark_check_root/existing/sentinel"
-    expect_failure 'existing output directory' 'output already exists' \
-        bash "$self" --sanity --samples 1 \
-        --output "$benchmark_check_root/existing" "$tiny"
-    [[ $(<"$benchmark_check_root/existing/sentinel") == keep ]] || \
-        fail 'existing output directory was modified'
-
-    expect_failure 'missing MScompress' "$benchmark_check_root/missing-mscompress" \
-        env MZARC_BENCH_CHECKING=true \
-        MZARC_BENCH_MSCOMPRESS="$benchmark_check_root/missing-mscompress" \
-        bash "$self" --sanity --samples 1 \
-        --output "$benchmark_check_root/missing-tool" "$tiny"
-    [[ ! -e "$benchmark_check_root/missing-tool" ]] || \
-        fail 'missing tool created output'
-
-    mkdir "$benchmark_check_root/fake"
-    cat >"$benchmark_check_root/fake/zebrac" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ ${1:-} == --version ]]; then
-    echo 'zebrac 0.6.2'
-    exit 0
-fi
-json=""
-while (($#)); do
-    if [[ $1 == --json ]]; then
-        json=$2
-        shift 2
-    else
-        shift
-    fi
-done
-[[ -n "$json" ]]
-printf '{}\n' >"$json"
-EOF
-    chmod +x "$benchmark_check_root/fake/zebrac"
-    expect_failure 'malformed zebrac result' 'invalid zebrac result' \
-        env MZARC_BENCH_CHECKING=true \
-        MZARC_BENCH_ZEBRAC="$benchmark_check_root/fake/zebrac" \
-        bash "$self" --sanity --samples 1 \
-        --output "$benchmark_check_root/malformed" "$tiny"
-    [[ ! -e "$benchmark_check_root/malformed/report.md" ]] || \
-        fail 'malformed zebrac result produced a report'
-
-    # The fake cmp gets its own PATH entry; the fake zebrac above must not shadow the real one.
-    real_cmp=$(command -v cmp) || fail 'cmp is unavailable'
-    mkdir "$benchmark_check_root/fake-cmp"
-    cat >"$benchmark_check_root/fake-cmp/cmp" <<EOF
-#!/usr/bin/env bash
-if [[ \$# -eq 2 && \$1 == */source.mzML && \$2 == */gzip/source ]]; then
-    echo 'injected byte mismatch' >&2
+die() {
+    echo "error: $1" >&2
     exit 1
-fi
-exec "$real_cmp" "\$@"
-EOF
-    chmod +x "$benchmark_check_root/fake-cmp/cmp"
-    expect_failure 'failed peer validation' 'injected byte mismatch' \
-        env PATH="$benchmark_check_root/fake-cmp:$PATH" \
-        bash "$self" --sanity --samples 1 \
-        --output "$benchmark_check_root/validation" "$tiny"
-    [[ ! -e "$benchmark_check_root/validation/report.md" ]] || \
-        fail 'failed validation produced a report'
-
-    if ! output=$(bash "$self" --sanity --samples 1 \
-        --output "$benchmark_check_root/success" "$tiny" 2>&1); then
-        printf '%s\n' "$output" >&2
-        fail 'complete sanity run'
-    fi
-    [[ -f "$benchmark_check_root/success/report.md" ]] || \
-        fail 'sanity run did not produce a report'
-    report_text=$(<"$benchmark_check_root/success/report.md")
-    for expected in '# Harness sanity check' 'not benchmark evidence' \
-        '## Whole document, byte exact' '## Spectra only' '## Lossy archives' '## Steps of the spectra path' \
-        '| mzarc exact ' '| mzarc spectra ' '| MScompress -t1 ' '[P]' 'byte exact' \
-        'mzML lossy bounds' 'Dump V1 lossy bounds' 'reference dump' '| IQR ' 'Load average'; do
-        [[ "$report_text" == *"$expected"* ]] || \
-            fail "report is missing: $expected"
-    done
-    shopt -s nullglob
-    local json_files=("$benchmark_check_root/success/zebrac/"*.json)
-    shopt -u nullglob
-    ((${#json_files[@]} == 30)) || fail 'sanity run did not retain 30 zebrac results'
-    [[ ! -e "$benchmark_check_root/success/figures" ]] || fail 'sanity run drew figures'
-    rows=$(wc -l <"$benchmark_check_root/success/exact.tsv")
-    ((rows == 8)) || fail 'sanity run did not retain eight byte-exact rows'
-    rows=$(wc -l <"$benchmark_check_root/success/spectra.tsv")
-    ((rows == 3)) || fail 'sanity run did not retain three spectra-only rows'
-    rows=$(wc -l <"$benchmark_check_root/success/lossy.tsv")
-    ((rows == 2)) || fail 'sanity run did not retain two lossy rows'
-    rows=$(wc -l <"$benchmark_check_root/success/lossy-errors.tsv")
-    ((rows == 2)) || fail 'sanity run did not retain two lossy error rows'
-    rows=$(wc -l <"$benchmark_check_root/success/steps.tsv")
-    ((rows == 6)) || fail 'sanity run did not retain six step rows'
-    rows=$(wc -l <"$benchmark_check_root/success/context.tsv")
-    ((rows > 20)) || fail 'sanity run did not retain its run context'
-    echo 'PASS benchmark check: complete sanity run'
-
-    # A peer whose decoded document fails the check is reported as not measured; the run finishes.
-    mkdir "$benchmark_check_root/fake-mscompress"
-    cat >"$benchmark_check_root/fake-mscompress/mscompress" <<'FAKE'
-#!/usr/bin/env bash
-if [[ $1 == --json ]]; then
-    printf '{"version":"0.0.0"}\n'
-    exit 0
-fi
-printf '<mzML><binary>\n' >"$4"
-FAKE
-    chmod +x "$benchmark_check_root/fake-mscompress/mscompress"
-    if ! output=$(env MZARC_BENCH_CHECKING=true \
-        MZARC_BENCH_MSCOMPRESS="$benchmark_check_root/fake-mscompress/mscompress" \
-        bash "$self" --sanity --samples 1 --output "$benchmark_check_root/peer-failure" "$tiny" 2>&1); then
-        printf '%s\n' "$output" >&2
-        fail 'run with a failing peer'
-    fi
-    report_text=$(<"$benchmark_check_root/peer-failure/report.md")
-    [[ "$report_text" == *'Not measured'* && "$report_text" == *'`MScompress -t1`: its decoded mzML does not parse'* ]] || \
-        fail 'report does not list the failing peer'
-    rows=$(wc -l <"$benchmark_check_root/peer-failure/failures.tsv")
-    ((rows == 2)) || fail 'run did not record both MScompress failures'
-    echo 'PASS benchmark check: failing peer reported as not measured'
 }
 
-if [[ ${1:-} == --check ]]; then
-    (($# == 1)) || {
-        usage >&2
-        exit 1
-    }
-    run_checks
-    exit 0
-fi
-
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+data_root=$(realpath -m "${MZARC_DATA:-$HOME/Github/data/mzml}")
+results="$root/bench/results"
+cache_dir=${MZARC_BENCH_CACHE:-$root/tmp/bench/cache}
+mzarc="$root/zig-out/bin/mzarc"
+compare="$root/zig-out/validation/compare"
+mscompress=${MZARC_BENCH_MSCOMPRESS:-$root/tools/bin/mscompress-msz}
+python="$root/bench/venv/bin/python"
 threads=4
-samples=5
-output_dir=""
-input=""
-sanity=false
+at_once=4
 
+samples=""
+target=""
+output=""
+input=""
+peers=false
+check=false
 while (($#)); do
     case "$1" in
-        --output)
-            output_dir=${2:?missing directory after --output}
-            shift 2
-            ;;
-        --threads)
-            threads=${2:?missing count after --threads}
-            shift 2
-            ;;
-        --samples)
-            samples=${2:?missing count after --samples}
-            shift 2
-            ;;
-        --sanity)
-            sanity=true
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        -*)
-            echo "error: unknown option: $1" >&2
-            usage >&2
-            exit 1
-            ;;
-        *)
-            if [[ -n "$input" ]]; then
-                echo "error: only one mzML input is accepted" >&2
-                exit 1
-            fi
-            input=$1
-            shift
-            ;;
+        --samples) samples=${2:?missing number after --samples}; shift ;;
+        --version) target=${2:?missing number after --version}; shift ;;
+        --output) output=${2:?missing directory after --output}; shift ;;
+        --peers) peers=true ;;
+        --check) check=true ;;
+        -h | --help) usage; exit ;;
+        -*) die "unknown option: $1" ;;
+        *) [[ -z "$input" ]] || die "only one file is taken: $1"; input=$1 ;;
     esac
+    shift
 done
-
-if [[ -z "$input" ]]; then
-    usage >&2
-    exit 1
-fi
-if [[ ! "$threads" =~ ^[1-9][0-9]*$ ]]; then
-    echo "error: --threads must be a positive integer" >&2
-    exit 1
-fi
-if [[ ! "$samples" =~ ^[1-9][0-9]*$ ]]; then
-    echo "error: --samples must be a positive integer" >&2
-    exit 1
-fi
-if ((samples > 10000)); then
-    echo "error: --samples cannot exceed zebrac's 10000-sample cap" >&2
-    exit 1
-fi
-
-if [[ ! -f "$input" ]]; then
-    echo "error: input not found: $input" >&2
-    exit 1
-fi
-input=$(realpath "$input")
-readonly source_name=${input##*/}
-if [[ "$input" == "$(realpath -m "$data_root")/examples/"* && "$sanity" != true ]]; then
-    echo 'error: parser examples are sanity inputs, not benchmark inputs' >&2
-    echo 'rerun with --sanity to check harness wiring' >&2
-    exit 1
-fi
-source_display=$input
-data_root_real=$(realpath -m "$data_root")
-if [[ "$input" == "$repo_root/"* ]]; then
-    source_display=${input#"$repo_root/"}
-elif [[ "$input" == "$data_root_real/"* ]]; then
-    source_display="<data root>/${input#"$data_root_real/"}"
-fi
-
-if [[ -z "$output_dir" ]]; then
-    output_dir="$repo_root/tmp/bench/runs/local-$(date +%Y%m%d-%H%M%S)-$$"
-elif [[ "$output_dir" != /* ]]; then
-    output_dir="$repo_root/$output_dir"
-fi
-if [[ -e "$output_dir" ]]; then
-    echo "error: output already exists: $output_dir" >&2
-    exit 1
-fi
-
-zig=$(command -v zig || true)
-readonly zig
-readonly mzarc="$repo_root/zig-out/bin/mzarc"
-zebrac=$(command -v zebrac || true)
-mscompress="$repo_root/tools/bin/mscompress-msz"
-if [[ ${MZARC_BENCH_CHECKING:-} == true ]]; then
-    zebrac="${MZARC_BENCH_ZEBRAC:-$zebrac}"
-    mscompress="${MZARC_BENCH_MSCOMPRESS:-$mscompress}"
-fi
-readonly zebrac mscompress
-
-for path in "$zig" "$zebrac" "$mscompress"; do
-    if [[ -z "$path" || ! -x "$path" ]]; then
-        echo "error: required executable not found: ${path:-zig or zebrac on PATH}" >&2
-        if [[ "$path" == "$mscompress" ]]; then
-            echo "run: bash tools/build_mscompress.sh" >&2
-        fi
-        exit 1
-    fi
-done
-
-for command in gzip pigz zstd xz jq; do
-    if ! command -v "$command" >/dev/null; then
-        echo "error: required benchmark command not found: $command" >&2
-        exit 1
-    fi
-done
-readonly python="$repo_root/bench/venv/bin/python"
-if [[ ! -x "$python" ]]; then
-    echo "error: bench/venv is missing; run: bash bench/setup.sh" >&2
-    exit 1
-fi
-gzip_bin=$(command -v gzip)
-pigz_bin=$(command -v pigz)
-zstd_bin=$(command -v zstd)
-xz_bin=$(command -v xz)
-jq_bin=$(command -v jq)
-host=$(uname -srmo)
-cpu="unknown"
-if command -v lscpu >/dev/null; then
-    cpu=$(lscpu | awk -F: '/^Model name:/ {sub(/^[[:space:]]+/, "", $2); print $2; exit}')
-fi
-
-mzarc_version=$(awk -F'"' '/^[[:space:]]*\.version = "[0-9]+\.[0-9]+\.[0-9]+"/ { print $2; exit }' "$repo_root/build.zig.zon")
-changelog_version=$(awk -F'[][]' '/^## \[[0-9]+\.[0-9]+\.[0-9]+\]/ { print $2; exit }' "$repo_root/CHANGELOG.md")
-if [[ -z "$mzarc_version" || "$mzarc_version" != "$changelog_version" ]]; then
-    echo "error: build version '$mzarc_version' does not match latest changelog version '$changelog_version'" >&2
-    exit 1
-fi
-zig_version=$("$zig" version)
-mzarc_commit=$(git -C "$repo_root" rev-parse --short HEAD)
-# Only the files that build the binary decide whether the measured code matches the commit.
-if [[ -n $(git -C "$repo_root" status --porcelain --untracked-files=no -- src vendor build.zig build.zig.zon) ]]; then
-    mzarc_commit+=" (dirty)"
-fi
-if [[ "$zig_version" != 0.16.0 ]]; then
-    echo "error: Zig 0.16.0 is required; $zig reports $zig_version" >&2
-    exit 1
-fi
-# The build fetches zmz by URL and hash, so the pinned package hash names the exact zmz source.
-zmz_version=$(awk -F'"' '/^[[:space:]]*\.hash = "zmz-/ { sub(/^zmz-/, "", $2); split($2, part, "-"); print part[1]; exit }' "$repo_root/build.zig.zon")
-if [[ ! "$zmz_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "error: could not read the pinned zmz version from build.zig.zon" >&2
-    exit 1
-fi
-zebrac_version=$("$zebrac" --version)
-zebrac_json_version=${zebrac_version#zebrac }
-if [[ -z "$zebrac_json_version" || "$zebrac_json_version" == "$zebrac_version" ]]; then
-    echo "error: unexpected zebrac version output: $zebrac_version" >&2
-    exit 1
-fi
-gzip_version=$("$gzip_bin" --version | sed -n '1p')
-pigz_version=$("$pigz_bin" --version)
-zstd_version=$("$zstd_bin" --version | sed -E 's/^.* v([^,]+),.*$/zstd \1/')
-xz_version=$("$xz_bin" --version | sed -n '1p' | awk '{ print "xz " $NF }')
-mscompress_version=$("$mscompress" --json --version | "$jq_bin" -r .version)
-jq_version=$("$jq_bin" --version)
-matplotlib_version=$("$python" -I -c 'import matplotlib; print(matplotlib.__version__)')
-readonly mzarc_version changelog_version zig_version zmz_version mzarc_commit
-readonly zebrac_version zebrac_json_version gzip_version pigz_version zstd_version
-readonly xz_version mscompress_version jq_version matplotlib_version
-
-cpu_governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)
-load_start=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown)
-readonly cpu_governor load_start
+[[ -n "$input" || -z "$samples$output" ]] || die '--samples and --output go with one file; inputs.tsv says how often the others run'
+samples=${samples:-5}
+[[ "$samples" =~ ^[1-9][0-9]*$ ]] || die '--samples takes a positive number'
+[[ -z "$input" || -f "$input" ]] || die "file not found: $input"
+[[ -z "$input" ]] || input=$(realpath -- "$input")
+[[ -z "$output" ]] || output=$(realpath -m -- "$output")
 
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/mzarc-benchmark.XXXXXX")
-trap 'remove_scratch "$scratch"' EXIT
+cleanup() {
+    local entry
+    wait
+    for entry in "${scratch:?}"/*/* "$scratch"/*; do [[ ! -f "$entry" ]] || rm -f -- "$entry"; done
+    for entry in "$scratch"/*/ "$scratch"; do [[ ! -d "$entry" ]] || rmdir -- "$entry"; done
+}
+trap cleanup EXIT
 
-mkdir -p "$output_dir/zebrac"
-cp "$input" "$scratch/source.mzML"
+need() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null || die "$tool is missing (tools/build_mscompress.sh builds MScompress, bench/setup.sh the Python environment)"
+    done
+}
+need "$python"
 
-echo "building stripped ReleaseFast mzarc"
-cd "$repo_root"
-"$zig" build --release=fast \
-    --cache-dir "$repo_root/.zig-cache" \
-    --summary all
+if $check; then
+    tiny="$data_root/examples/tiny.pwiz.1.1.mzML"
+    run() { MZARC_BENCH_CACHE="$scratch/$2" bash "${BASH_SOURCE[0]}" --samples 1 --output "$scratch/$1" "$tiny" >"$scratch/log" 2>&1 || { cat "$scratch/log" >&2; die "the run '$1' failed"; }; }
+    holds() { local text; for text in "${@:2}"; do grep -qF -- "$text" "$scratch/$1/report.md" || die "the report of '$1' lacks: $text"; done; }
+    run complete cache
+    holds complete 'too small' '| mzarc exact ' '| mzarc lossy ' '| xz -6 -T4 ' '| MScompress -t4 '
+    echo 'PASS a complete run'
+    run again cache
+    timed=$'\t(mzarc|zstd) '
+    diff <(grep -vE "$timed" "$scratch/complete/rows.tsv") <(grep -vE "$timed" "$scratch/again/rows.tsv") >&2 || die 'the rows of the other tools are not used again'
+    for tool in mzarc zstd; do
+        ! diff -q <(grep $'\t'"$tool " "$scratch/complete/rows.tsv") <(grep $'\t'"$tool " "$scratch/again/rows.tsv") >/dev/null || die "$tool is not measured again"
+    done
+    echo 'PASS a run that uses rows again'
+    # With one worker this tool restores a file that is cut off, with more one that holds another value.
+    mkdir "$scratch/fake"
+    cat >"$scratch/fake/mscompress" <<'FAKE'
+#!/usr/bin/env bash
+case "$1 $2" in
+    '--json --version') echo '{"version":"0.0.0"}' ;;
+    '-t 1') printf '<mzML><binary>\n' >"$4" ;;
+    *) sed 's/<binary>A/<binary>B/' "$3" >"$4" ;;
+esac
+FAKE
+    chmod +x "$scratch/fake/mscompress"
+    MZARC_BENCH_MSCOMPRESS="$scratch/fake/mscompress" run failing other-cache
+    holds failing '`MScompress -t1` is not measured: its restored file does not parse' '`MScompress -t4` is not measured: its restored file differs: '
+    echo 'PASS a run with a tool that fails'
+    "$python" -I "$root/bench/report.py" --check
+    echo 'PASS the page fits the rows'
+    exit
+fi
 
-# The untimed reference dump: every spectra-only and lossy row is checked against it.
-echo "creating the reference Dump V1"
-"$mzarc" dump "$scratch/source.mzML" -o "$scratch/source.bin"
-dump_info=$("$mzarc" dump-inspect "$scratch/source.bin" 2>&1)
-spectra=$(awk -F': ' '$1 == "spectra" { print $2; exit }' <<<"$dump_info")
-total_peaks=$(awk -F': ' '$1 == "total peaks" { print $2; exit }' <<<"$dump_info")
-ms1_count=$(awk -F': ' '$1 == "ms1 count" { print $2; exit }' <<<"$dump_info")
-ms2_count=$(awk -F': ' '$1 == "ms2 count" { print $2; exit }' <<<"$dump_info")
-readonly spectra total_peaks ms1_count ms2_count
-for value in "$spectra" "$total_peaks" "$ms1_count" "$ms2_count"; do
-    if [[ ! "$value" =~ ^[0-9]+$ ]]; then
-        echo 'error: could not read source shape from mzarc dump-inspect' >&2
-        exit 1
+# --- What a run needs ---
+
+need zig zebrac jq
+[[ $(zebrac --version) == 'zebrac 0.6.2' ]] || die "zebrac 0.6.2 is needed, not $(zebrac --version)"
+limit=$(cat "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.max" 2>/dev/null || echo max)
+[[ "$limit" == max ]] ||
+    die "this shell has a memory limit of $limit bytes; the kernel counts written files in it, and slows writing to the speed of the disk"
+cd "$root"
+
+# The program is named after the last commit that changed it, or after the version when that is not tagged yet.
+number=$(awk -F'"' '/\.version/ { print $2; exit }' build.zig.zon)
+commit=$(git log -1 --format=%h -- src build.zig build.zig.zon)
+if git rev-parse -q --verify "refs/tags/v$number" >/dev/null; then
+    number=$(git describe --tags --match "v$number" "$commit" | sed 's/^v//')
+fi
+git diff --quiet HEAD -- src build.zig || number+=-dirty
+number=${target:-$number}
+[[ -n "$input" || "$number" =~ ^[0-9.]+$ ]] || die "mzarc has changed since its last release; name the version it is for, as in --version 0.6.0"
+
+# COMMAND : the name and version of a tool.
+version() {
+    case "$1" in
+        "$mzarc") echo "mzarc $number" ;;
+        "$mscompress") echo "MScompress $("$mscompress" --json --version | jq -r .version)" ;;
+        zstd) zstd --version | sed -E 's/^.* v([^,]+),.*$/zstd \1/' ;;
+        xz) echo "xz $(xz --version | awk 'NR == 1 { print $NF }')" ;;
+        *) "$1" --version 2>&1 | head -1 ;;
+    esac
+}
+
+# --- Measuring ---
+
+# OUTPUT NAME COMMAND... : one run that is not timed and $samples that are, each into an output that does
+# not exist yet, as in use. Leaves the median, quartile range, mean, and standard deviation of the
+# milliseconds, the median MiB of peak memory, and the median instructions in $work/NAME. Without timed
+# runs, only the peak memory. Runs whose quartile range is above a tenth of their median are made again, at
+# most twice, and the steadiest ones count.
+measure() {
+    local output=$1 name=$2 command k again spread steadiest=1000000 numbers
+    shift 2
+    command=$(printf '%q ' "$@")
+    for again in no once twice; do
+        for ((k = 0; k <= samples; k++)); do
+            rm -f -- "$output"
+            zebrac --duration 0 --min-samples 1 --max-samples 1 --warmup 0 --quiet --json "$work/sample.$k" -- "${command% }" 2>"$work/zebrac" ||
+                { cat "$work/zebrac" >&2; exit 1; }
+        done
+        ((samples == 0)) || rm -- "$work/sample.0"
+        jq -rs --argjson timed "$samples" 'def at(q): sort | .[((length - 1) * q | round)];
+            def short: . * 1e6 | round / 1e6;
+            map(.results[0]) | if any(.failed_sample_count != 0) then error("a run failed") else . end
+            | (map(.peak_rss.median / 1048576) | at(0.5)) as $memory
+            | if $timed == 0 then 0, (["", "", "", "", $memory, ""] | @tsv) else
+                (map(.wall_time.median / 1e6)) as $ms | ($ms | at(0.5)) as $median | ($ms | at(0.75) - at(0.25)) as $range
+                | ($ms | add / length) as $mean | ($ms | map(. - $mean | . * .) | add / length | sqrt) as $deviation
+                | ($range / $median * 1000 | round),
+                  ([$median, ($range | short), ($mean | short), ($deviation | short), $memory, (map(.instructions.median // 0) | at(0.5))] | @tsv)
+              end' "$work"/sample.* >"$work/numbers"
+        rm -- "$work"/sample.*
+        { read -r spread; IFS= read -r numbers; } <"$work/numbers"
+        if ((spread < steadiest)); then steadiest=$spread; echo "$numbers" >"$work/$name"; fi
+        ((spread > 100)) || break
+    done
+}
+
+# KIND METHOD THREADS COMMAND BYTES ENCODE DECODE NOTE : adds a row, and keeps another tool's for later runs.
+add() {
+    local line
+    line=$(IFS=$'\t'; echo "$label"$'\t'"$1"$'\t'"$2"$'\t'"$3"$'\t'"$(version "$4")"$'\t'"$(date +%F)"$'\t'"$samples"$'\t'"${*:5}")
+    echo "$line" >>"$work/rows.tsv"
+    [[ "$4" != "$mzarc" ]] || return 0
+    { [[ ! -f "$cache" ]] || awk -F'\t' -v method="$2" '$3 != method' "$cache"; echo "$line"; } >"$work/cache"
+    mv -- "$work/cache" "$cache"
+}
+
+# METHOD : adds the row that an earlier run kept, if there is one, and if it has times where they are wanted.
+kept() {
+    ((samples == 0)) || [[ "$1" != zstd* ]] || return 1
+    ! $peers && awk -F'\t' -v input="$label" -v method="$1" -v timed="$samples" '
+        $1 == input && $3 == method && ($7 > 0 || timed == 0) { print; found = 1; exit } END { exit !found }' \
+        <(cat "$cache" "$results/rows.tsv" 2>/dev/null) >>"$work/rows.tsv"
+}
+
+# METHOD THREADS ARCHIVE RESTORED ENCODE... -- DECODE... : a method that gives the file back.
+exact() {
+    local method=$1 workers=$2 archive=$3 restored=$4 tool=$5
+    shift 4
+    if kept "$method"; then return; fi
+    need "$tool"
+    local -a encode=()
+    while [[ $1 != -- ]]; do encode+=("$1"); shift; done
+    shift
+    [[ "$archive" != "$restored".* ]] || cp "$source" "$restored"
+    measure "$archive" encode "${encode[@]}"
+    measure "$restored" decode "$@"
+    cmp "$source" "$restored" || die "$method does not give $label back"
+    add exact "$method" "$workers" "$tool" "$(stat -c %s "$archive")" "$(<"$work/encode")" "$(<"$work/decode")" ''
+    rm -f -- "$archive" "$restored"
+}
+
+# METHOD THREADS SUFFIX TOOL... : a tool that writes its archive beside the file.
+beside() {
+    local method=$1 workers=$2 suffix=$3
+    shift 3
+    exact "$method" "$workers" "$b.$suffix" "$b" "$@" -k "$b" -- "$@" -d -k "$b.$suffix"
+}
+
+# METHOD WORKERS THREADS : MScompress, which gives the values back and may fail.
+values() {
+    local method=$1 archive="$work/a.msz" restored="$work/b.mzML" reason nothing=$'\t\t\t\t\t'
+    if kept "$method"; then return; fi
+    need "$mscompress"
+    if ! "$mscompress" -t "$2" "$source" "$archive" >/dev/null || ! "$mscompress" -t "$2" "$archive" "$restored" >/dev/null; then
+        reason='it ended with an error'
+    elif ! "$compare" "$source" "$restored" >"$work/difference" 2>"$work/error"; then
+        reason="its restored file $(if [[ -s "$work/difference" ]]; then cat "$work/difference"; else echo "does not parse"; fi)"
+    else
+        measure "$archive" encode "$mscompress" -t "$2" "$source" "$archive"
+        measure "$restored" decode "$mscompress" -t "$2" "$archive" "$restored"
+        add values "$method" "$3" "$mscompress" "$(stat -c %s "$archive")" "$(<"$work/encode")" "$(<"$work/decode")" ''
+        rm -f -- "$archive" "$restored"
+        return
     fi
+    add failed "$method" "$3" "$mscompress" '' "$nothing" "$nothing" "$reason"
+    rm -f -- "$archive" "$restored"
+}
+
+# LABEL FILE SAMPLES : every method on one file. Leaves its rows and what is known of it in $scratch/LABEL,
+# as rows.tsv and files.tsv. A file that is not timed gets one row for each tool, on one thread.
+one() {
+    local label=$1 samples=$3 work="$scratch/$1" single='1 / 1' many="$threads / $threads" side name field
+    local source="$work/source.mzML" a="$work/a" b="$work/b" cache load_start exact_arrays lossy_arrays
+    mkdir "$work"
+    cp "$2" "$source"
+    cache="$cache_dir/$label-$(stat -c %s "$source").tsv"
+    {
+        printf 'input\tkind\tmethod\tthreads\tversion\tmeasured\tsamples\tarchive_bytes\t'
+        for side in encode decode; do for name in ms iqr_ms mean_ms sd_ms rss_mib instructions; do printf '%s_%s\t' "$side" "$name"; done; done
+        echo note
+    } >"$work/rows.tsv"
+
+    load_start=$(cut -d' ' -f1-3 /proc/loadavg)
+    measure "$a" encode "$mzarc" encode "$source" -o "$a"
+    measure "$b" decode "$mzarc" decode "$a" -o "$b"
+    cmp "$source" "$b" || die "mzarc does not give $label back"
+    add exact 'mzarc exact' "$single" "$mzarc" "$(stat -c %s "$a")" "$(<"$work/encode")" "$(<"$work/decode")" ''
+    exact_arrays=$("$python" -I bench/arrays.py "$a")
+    rm -- "$a" "$b"
+    exact 'zstd -3 --single-thread' "$single" "$a" "$b" zstd -q -3 --single-thread --no-asyncio "$source" -o "$a" -- zstd -q -d --no-asyncio "$a" -o "$b"
+    ((samples == 0)) ||
+        exact "zstd -3 -T$threads [P]" "$threads / 1+I/O" "$a" "$b" zstd -q -3 "-T$threads" "$source" -o "$a" -- zstd -q -d "$a" -o "$b"
+    measure "$a" encode "$mzarc" encode "$source" -o "$a" --lossy
+    measure "$b" decode "$mzarc" decode "$a" -o "$b"
+    "$compare" "$source" "$b" --lossy >"$work/errors" || die "a value of the lossy archive of $label is off by too much"
+    add lossy 'mzarc lossy' "$single" "$mzarc" "$(stat -c %s "$a")" "$(<"$work/encode")" "$(<"$work/decode")" ''
+    lossy_arrays=$("$python" -I bench/arrays.py "$a")
+    rm -- "$a" "$b"
+    local -a facts=(
+        input "$label"
+        mzml_bytes "$(stat -c %s "$source")"
+        mzml_array_bytes "$("$python" -I bench/arrays.py "$source")"
+        exact_array_bytes "$exact_arrays"
+        lossy_array_bytes "$lossy_arrays"
+    )
+    while IFS=': ' read -r name field; do
+        [[ "$name" != *_error ]] || name="lossy_$name"
+        facts+=("$name" "$field")
+    done <"$work/errors"
+    facts+=(
+        measured "$(date --iso-8601=seconds)"
+        load_start "$load_start"
+        load_end "$(cut -d' ' -f1-3 /proc/loadavg)"
+        cpu "$(lscpu | awk -F': *' '/^Model name/ { print $2; exit }')"
+        host "$(uname -srmo)"
+        governor "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+        commit "$commit"
+        zig "$(zig version)"
+        zmz "$(sed -n 's/.*"zmz-\([0-9.]*\)-.*/\1/p' build.zig.zon)"
+        zebrac "$(zebrac --version)"
+    )
+
+    beside 'gzip -6' "$single" gz gzip -6 -n
+    beside 'xz -6 -T1' "$single" xz xz -q -6 -T 1
+    values 'MScompress -t1' 1 "$single"
+    if ((samples > 0)); then
+        beside 'pigz -6 -p1' "$single" gz pigz -6 -n -p 1
+        beside "pigz -6 -p$threads [P]" "$many" gz pigz -6 -n -p "$threads"
+        beside "xz -6 -T$threads [P]" "$many" xz xz -q -6 -T "$threads"
+        values "MScompress -t$threads [P]" "$threads" "$many"
+    fi
+    {
+        for ((field = 0; field < ${#facts[@]}; field += 2)); do printf '%s\t' "${facts[field]}"; done | sed 's/\t$/\n/'
+        for ((field = 1; field < ${#facts[@]}; field += 2)); do printf '%s\t' "${facts[field]}"; done | sed 's/\t$/\n/'
+    } >"$work/files.tsv"
+    rm -f -- "$source" "$b"
+    echo "$label: done"
+}
+
+# NAME : the tables of that name of every measured file as one, in the order of the arguments that follow.
+joined() {
+    local table=$1 label
+    shift
+    for label in "$@"; do cat "$scratch/$label/$table"; done | awk 'NR == 1 { header = $0; print; next } $0 != header'
+}
+
+# --- One file, or all of them ---
+
+echo 'building mzarc and the comparison of arrays'
+zig build install compare --release=fast --summary failures
+mkdir -p "$cache_dir"
+
+if [[ -n "$input" ]]; then
+    label=$(awk -F'\t' -v bytes="$(stat -c %s "$input")" '$2 == bytes { print $1 }' bench/inputs.tsv)
+    if [[ -z "$label" ]]; then
+        label=$(basename "${input%.*}")
+        label=${label//[^A-Za-z0-9._-]/_}
+    fi
+    output=${output:-$root/tmp/bench/runs/$(date +%Y%m%d-%H%M%S)-$label}
+    [[ ! -e "$output" ]] || die "output already exists: $output"
+    one "$label" "$input" "$samples"
+    mkdir -p "$output"
+    cp "$scratch/$label"/{rows,files}.tsv "$output"
+    "$python" -I bench/report.py "$output"
+    exit
+fi
+
+declare -A file runs
+labels=()
+while IFS=$'\t' read -r label bytes count _; do
+    [[ "$label" != label ]] || continue
+    file[$label]=$(find -L "$data_root" -type f -size "${bytes}c" -print -quit)
+    [[ -n "${file[$label]}" ]] || die "no file of $bytes bytes for $label below $data_root (MZARC_DATA names another folder)"
+    runs[$label]=$count
+    labels+=("$label")
+done <bench/inputs.tsv
+
+for label in "${labels[@]}"; do
+    ((runs[$label] == 0)) || continue
+    (($(jobs -rp | wc -l) < at_once)) || wait -n || true
+    one "$label" "${file[$label]}" 0 &
+done
+wait
+for label in "${labels[@]}"; do
+    ((runs[$label] > 0)) || [[ -f "$scratch/$label/files.tsv" ]] || die "$label failed, so nothing is recorded"
+done
+for label in "${labels[@]}"; do
+    ((runs[$label] == 0)) || one "$label" "${file[$label]}" "${runs[$label]}"
 done
 
-mzml_bytes=$(stat -c %s "$scratch/source.mzML")
-dump_bytes=$(stat -c %s "$scratch/source.bin")
-readonly mzml_bytes dump_bytes
-readonly rows_exact="$output_dir/exact.tsv"
-readonly rows_spectra="$output_dir/spectra.tsv"
-readonly rows_lossy="$output_dir/lossy.tsv"
-readonly lossy_errors="$output_dir/lossy-errors.tsv"
-# Peer methods whose untimed round trip failed: method, then the reason. They are not timed.
-readonly failures="$output_dir/failures.tsv"
-readonly rows_steps="$output_dir/steps.tsv"
-: >"$rows_exact"
-: >"$rows_spectra"
-: >"$rows_lossy"
-: >"$failures"
-: >"$lossy_errors"
-: >"$rows_steps"
-
-zebrac_command() {
-    local command=""
-    local argument encoded character
-    local index
-
-    for argument in "$@"; do
-        encoded=""
-        if [[ -z "$argument" ]]; then
-            encoded="''"
-        else
-            for ((index = 0; index < ${#argument}; index++)); do
-                character=${argument:index:1}
-                case "$character" in
-                    [[:alnum:]]|'_'|'.'|'/'|'-'|':'|'='|','|'+'|'@'|'%') encoded+="$character" ;;
-                    *) encoded+="\\$character" ;;
-                esac
-            done
-        fi
-        if [[ -n "$command" ]]; then
-            command+=' '
-        fi
-        command+="$encoded"
-    done
-    printf '%s' "$command"
-}
-
-measure() {
-    local operation_id=$1
-    shift
-    local command expected_argv
-    local json="$output_dir/zebrac/$operation_id.json"
-
-    command=$(zebrac_command "$@")
-    expected_argv=$("$jq_bin" -cn --args '$ARGS.positional' -- "$@")
-
-    "$zebrac" --duration 0 \
-        --min-samples "$samples" \
-        --max-samples "$samples" \
-        --warmup 1 \
-        --quiet \
-        --json "$json" \
-        -- "$command"
-
-    if ! "$jq_bin" -e \
-        --argjson samples "$samples" \
-        --argjson expected_argv "$expected_argv" \
-        --arg command "$command" \
-        --arg zebrac_version "$zebrac_json_version" \
-        '.schema_version == 1 and
-         .zebrac_version == $zebrac_version and
-         .config.duration_ms == 0 and
-         .config.min_samples == $samples and
-         .config.max_samples == $samples and
-         .config.warmup == 1 and
-         .config.allow_failures == false and
-         (.results | length) == 1 and
-         .results[0].command == $command and
-         .results[0].argv == $expected_argv and
-         .results[0].sample_count == $samples and
-         .results[0].failed_sample_count == 0 and
-         .results[0].wall_time.unit == "nanoseconds" and
-         .results[0].wall_time.sample_count == $samples and
-         (.results[0].wall_time.mean | type == "number") and
-         (.results[0].wall_time.std_dev | type == "number") and
-         (.results[0].wall_time.median | type == "number") and
-         (.results[0].wall_time.q1 | type == "number") and
-         (.results[0].wall_time.q3 | type == "number") and
-         .results[0].peak_rss.unit == "bytes" and
-         .results[0].peak_rss.sample_count == $samples and
-         (.results[0].peak_rss.median | type == "number")' \
-        "$json" >/dev/null; then
-        echo "error: invalid zebrac result: $json" >&2
-        return 1
-    fi
-}
-
-record_row() {
-    local rows=$1
-    local method=$2
-    local thread_class=$3
-    local validation=$4
-    local input_bytes=$5
-    local artifact=$6
-    local encode_json=$7
-    local decode_json=$8
-    local artifact_bytes
-
-    artifact_bytes=$(stat -c %s "$artifact")
-    "$jq_bin" -r \
-        --arg method "$method" \
-        --arg threads "$thread_class" \
-        --arg validation "$validation" \
-        --argjson input_bytes "$input_bytes" \
-        --argjson artifact_bytes "$artifact_bytes" \
-        --slurpfile decode "$decode_json" '
-        .results[0] as $encode |
-        $decode[0].results[0] as $decode |
-        [
-          $method,
-          $threads,
-          $validation,
-          $artifact_bytes,
-          (100 * $artifact_bytes / $input_bytes),
-          ($encode.wall_time.median / 1000000),
-          (($encode.wall_time.q3 - $encode.wall_time.q1) / 1000000),
-          ($input_bytes * 1000000000 / $encode.wall_time.median / 1048576),
-          ($encode.peak_rss.median / 1048576),
-          ($decode.wall_time.median / 1000000),
-          (($decode.wall_time.q3 - $decode.wall_time.q1) / 1000000),
-          ($input_bytes * 1000000000 / $decode.wall_time.median / 1048576),
-          ($decode.peak_rss.median / 1048576),
-          ($encode.wall_time.mean / 1000000),
-          ($encode.wall_time.std_dev / 1000000),
-          ($decode.wall_time.mean / 1000000),
-          ($decode.wall_time.std_dev / 1000000),
-          ($encode.instructions.median // ""),
-          ($decode.instructions.median // ""),
-          $input_bytes
-        ] | @tsv' "$encode_json" >>"$rows"
-}
-
-# Records a row whose encode runs two measured steps in sequence, such as `mzarc dump` then encode:
-# medians and means add, IQRs add (an upper bound), SDs add in quadrature, and peak RSS is the larger
-# step's. Columns match record_row.
-record_steps_row() {
-    local rows=$1
-    local method=$2
-    local thread_class=$3
-    local validation=$4
-    local input_bytes=$5
-    local artifact=$6
-    local first_json=$7
-    local second_json=$8
-    local decode_json=$9
-    local artifact_bytes
-
-    artifact_bytes=$(stat -c %s "$artifact")
-    "$jq_bin" -r \
-        --arg method "$method" \
-        --arg threads "$thread_class" \
-        --arg validation "$validation" \
-        --argjson input_bytes "$input_bytes" \
-        --argjson artifact_bytes "$artifact_bytes" \
-        --slurpfile second "$second_json" \
-        --slurpfile decode "$decode_json" '
-        .results[0] as $first |
-        $second[0].results[0] as $then |
-        $decode[0].results[0] as $decode |
-        ($first.wall_time.median + $then.wall_time.median) as $median |
-        [
-          $method,
-          $threads,
-          $validation,
-          $artifact_bytes,
-          (100 * $artifact_bytes / $input_bytes),
-          ($median / 1000000),
-          ((($first.wall_time.q3 - $first.wall_time.q1) + ($then.wall_time.q3 - $then.wall_time.q1)) / 1000000),
-          ($input_bytes * 1000000000 / $median / 1048576),
-          ([$first.peak_rss.median, $then.peak_rss.median] | max / 1048576),
-          ($decode.wall_time.median / 1000000),
-          (($decode.wall_time.q3 - $decode.wall_time.q1) / 1000000),
-          ($input_bytes * 1000000000 / $decode.wall_time.median / 1048576),
-          ($decode.peak_rss.median / 1048576),
-          (($first.wall_time.mean + $then.wall_time.mean) / 1000000),
-          ((($first.wall_time.std_dev | . * .) + ($then.wall_time.std_dev | . * .) | sqrt) / 1000000),
-          ($decode.wall_time.mean / 1000000),
-          ($decode.wall_time.std_dev / 1000000),
-          (if ($first.instructions.median and $then.instructions.median) then $first.instructions.median + $then.instructions.median else "" end),
-          ($decode.instructions.median // ""),
-          $input_bytes
-        ] | @tsv' "$first_json" >>"$rows"
-}
-
-# Appends one step row: step, input bytes, output bytes, median ms, IQR ms, input MiB/s, peak RSS MiB,
-# and median instructions.
-record_step() {
-    local label=$1 input_bytes=$2 output_bytes=$3 operation_id=$4
-    "$jq_bin" -r --arg label "$label" --argjson input_bytes "$input_bytes" --argjson output_bytes "$output_bytes" '
-        .results[0] as $run |
-        [
-          $label,
-          $input_bytes,
-          $output_bytes,
-          ($run.wall_time.median / 1000000),
-          (($run.wall_time.q3 - $run.wall_time.q1) / 1000000),
-          ($input_bytes * 1000000000 / $run.wall_time.median / 1048576),
-          ($run.peak_rss.median / 1048576),
-          ($run.instructions.median // "")
-        ] | @tsv' "$output_dir/zebrac/$operation_id.json" >>"$rows_steps"
-}
-
-# The spectra path: `mzarc dump` reads the mzML, then the codec archives the dump. Its row adds the
-# two measured steps; decoding returns the Dump V1, checked byte for byte against the reference dump.
-run_mzarc_spectra() {
-    local work="$scratch/spectra"
-    mkdir -p "$work"
-
-    "$mzarc" dump "$scratch/source.mzML" -o "$work/source.bin"
-    cmp "$scratch/source.bin" "$work/source.bin"
-    "$mzarc" encode "$work/source.bin" -o "$work/archive.mzarc"
-    "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.bin"
-    cmp "$scratch/source.bin" "$work/decoded.bin"
-
-    measure spectra-dump "$mzarc" dump "$scratch/source.mzML" -o "$work/source.bin"
-    cmp "$scratch/source.bin" "$work/source.bin"
-    measure spectra-encode "$mzarc" encode "$work/source.bin" -o "$work/archive.mzarc"
-    measure spectra-decode "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.bin"
-    cmp "$scratch/source.bin" "$work/decoded.bin"
-    "$mzarc" validate "$work/source.bin" "$work/decoded.bin" --mode=lossless >/dev/null
-
-    local archive_bytes
-    archive_bytes=$(stat -c %s "$work/archive.mzarc")
-    record_steps_row "$rows_spectra" 'mzarc spectra' 'single / single' 'Dump V1 exact' \
-        "$mzml_bytes" "$work/archive.mzarc" \
-        "$output_dir/zebrac/spectra-dump.json" \
-        "$output_dir/zebrac/spectra-encode.json" \
-        "$output_dir/zebrac/spectra-decode.json"
-    record_step 'mzarc dump' "$mzml_bytes" "$dump_bytes" spectra-dump
-    record_step 'mzarc encode' "$dump_bytes" "$archive_bytes" spectra-encode
-    record_step 'mzarc decode' "$archive_bytes" "$dump_bytes" spectra-decode
-}
-
-# The commands that check and describe the spectra round trip, on the files run_mzarc_spectra validated.
-run_mzarc_commands() {
-    local work="$scratch/spectra"
-    local archive_bytes
-    archive_bytes=$(stat -c %s "$work/archive.mzarc")
-    "$mzarc" validate "$work/source.bin" "$work/decoded.bin" --mode=lossless >/dev/null
-    measure commands-validate "$mzarc" validate "$work/source.bin" "$work/decoded.bin" --mode=lossless
-    record_step 'mzarc validate' "$((2 * dump_bytes))" 0 commands-validate
-    "$mzarc" dump-inspect "$work/source.bin" >/dev/null
-    measure commands-dump-inspect "$mzarc" dump-inspect "$work/source.bin"
-    record_step 'mzarc dump-inspect' "$dump_bytes" 0 commands-dump-inspect
-    "$mzarc" inspect "$work/archive.mzarc" >/dev/null
-    measure commands-inspect "$mzarc" inspect "$work/archive.mzarc"
-    record_step 'mzarc inspect' "$archive_bytes" 0 commands-inspect
-}
-
-run_mzarc_exact() {
-    local work="$scratch/exact"
-    mkdir -p "$work"
-
-    "$mzarc" encode "$scratch/source.mzML" -o "$work/archive.mzarc" >/dev/null
-    "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.mzML" >/dev/null
-    cmp "$scratch/source.mzML" "$work/decoded.mzML"
-
-    measure exact-mzarc-encode "$mzarc" encode "$scratch/source.mzML" -o "$work/archive.mzarc"
-    measure exact-mzarc-decode "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.mzML"
-    cmp "$scratch/source.mzML" "$work/decoded.mzML"
-    record_row "$rows_exact" 'mzarc exact' 'single / single' 'byte exact' \
-        "$mzml_bytes" "$work/archive.mzarc" \
-        "$output_dir/zebrac/exact-mzarc-encode.json" \
-        "$output_dir/zebrac/exact-mzarc-decode.json"
-}
-
-# Validates a lossy round trip and keeps the largest m/z and log1p intensity errors it observed.
-validate_lossy() {
-    local method=$1
-    local mode=$2
-    local decoded=$3
-    local arrays=$4
-    local output
-
-    output=$("$mzarc" validate "$scratch/source.bin" "$decoded" "--mode=$mode")
-    awk -v method="$method" -v arrays="$arrays" '
-        $2 == "mz_max_observed_error" { mz = $3 }
-        $2 == "intensity_log1p_max_error" { log_error = $3; limit = $5 }
-        END {
-            if (mz == "" || log_error == "") exit 2
-            printf "%s\t%s\t%s\t%s\t%s\n", method, mz, log_error, limit, arrays
-        }
-    ' <<<"$output" >>"$lossy_errors"
-}
-
-run_mzarc_lossy_document() {
-    local method='mzarc lossy'
-    local work="$scratch/lossy-document"
-    mkdir -p "$work"
-
-    local summary arrays
-    summary=$("$mzarc" encode "$scratch/source.mzML" -o "$work/archive.mzarc" --lossy)
-    arrays=$(awk -F': ' '
-        $1 == "arrays coded" { coded = $2 }
-        $1 == "arrays kept exact" { kept = $2 }
-        END { if (coded == "" || kept == "") exit 2; printf "%d of %d", coded, coded + kept }
-    ' <<<"$summary")
-    "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.mzML" >/dev/null
-    "$mzarc" dump "$work/decoded.mzML" -o "$work/decoded.bin" >/dev/null
-    "$mzarc" validate "$scratch/source.bin" "$work/decoded.bin" --mode=mzml-lossy >/dev/null
-
-    measure lossy-document-encode "$mzarc" encode "$scratch/source.mzML" -o "$work/archive.mzarc" --lossy
-    measure lossy-document-decode "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.mzML"
-    "$mzarc" dump "$work/decoded.mzML" -o "$work/decoded.bin" >/dev/null
-    validate_lossy "$method" mzml-lossy "$work/decoded.bin" "$arrays"
-    record_row "$rows_lossy" "$method" 'single / single' 'mzML lossy bounds' \
-        "$mzml_bytes" "$work/archive.mzarc" \
-        "$output_dir/zebrac/lossy-document-encode.json" \
-        "$output_dir/zebrac/lossy-document-decode.json"
-}
-
-# The lossy spectra path: the measured `mzarc dump` of run_mzarc_spectra, then a lossy encode.
-run_mzarc_lossy_spectra() {
-    local method='mzarc spectra lossy'
-    local work="$scratch/lossy-spectra"
-    mkdir -p "$work"
-
-    "$mzarc" encode "$scratch/source.bin" -o "$work/archive.mzarc" --lossy
-    "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.bin"
-    "$mzarc" validate "$scratch/source.bin" "$work/decoded.bin" --mode=lossy >/dev/null
-
-    measure lossy-spectra-encode "$mzarc" encode "$scratch/source.bin" -o "$work/archive.mzarc" --lossy
-    measure lossy-spectra-decode "$mzarc" decode "$work/archive.mzarc" -o "$work/decoded.bin"
-    validate_lossy "$method" lossy "$work/decoded.bin" 'every array'
-    record_steps_row "$rows_lossy" "$method" 'single / single' 'Dump V1 lossy bounds' \
-        "$mzml_bytes" "$work/archive.mzarc" \
-        "$output_dir/zebrac/spectra-dump.json" \
-        "$output_dir/zebrac/lossy-spectra-encode.json" \
-        "$output_dir/zebrac/lossy-spectra-decode.json"
-}
-
-# The general-purpose compressors read and restore the whole mzML file byte for byte.
-run_gzip() {
-    local work="$scratch/gzip"
-    mkdir -p "$work"
-    cp "$scratch/source.mzML" "$work/source"
-
-    "$gzip_bin" -6 -n -f -k "$work/source"
-    "$gzip_bin" -d -f -k "$work/source.gz"
-    cmp "$scratch/source.mzML" "$work/source"
-
-    measure exact-gzip-encode "$gzip_bin" -6 -n -f -k "$work/source"
-    measure exact-gzip-decode "$gzip_bin" -d -f -k "$work/source.gz"
-    cmp "$scratch/source.mzML" "$work/source"
-    record_row "$rows_exact" 'gzip -6' 'single / single' 'byte exact' \
-        "$mzml_bytes" "$work/source.gz" \
-        "$output_dir/zebrac/exact-gzip-encode.json" \
-        "$output_dir/zebrac/exact-gzip-decode.json"
-}
-
-run_pigz() {
-    local workers=$1
-    local suffix=$2
-    local label=$3
-    local thread_class='single / single'
-    local work="$scratch/pigz-$suffix"
-    if ((workers > 1)); then
-        thread_class="fixed-$workers / fixed-$workers helpers"
-    fi
-    mkdir -p "$work"
-    cp "$scratch/source.mzML" "$work/source"
-
-    "$pigz_bin" -6 -p "$workers" -n -f -k "$work/source"
-    "$pigz_bin" -d -p "$workers" -f -k "$work/source.gz"
-    cmp "$scratch/source.mzML" "$work/source"
-
-    measure "exact-pigz-$suffix-encode" "$pigz_bin" -6 -p "$workers" -n -f -k "$work/source"
-    measure "exact-pigz-$suffix-decode" "$pigz_bin" -d -p "$workers" -f -k "$work/source.gz"
-    cmp "$scratch/source.mzML" "$work/source"
-    record_row "$rows_exact" "$label" "$thread_class" 'byte exact' \
-        "$mzml_bytes" "$work/source.gz" \
-        "$output_dir/zebrac/exact-pigz-$suffix-encode.json" \
-        "$output_dir/zebrac/exact-pigz-$suffix-decode.json"
-}
-
-run_zstd() {
-    local worker_arg=$1
-    local suffix=$2
-    local label=$3
-    local thread_class=$4
-    local work="$scratch/zstd-$suffix"
-    mkdir -p "$work"
-
-    "$zstd_bin" -q -3 "$worker_arg" --no-asyncio -f "$scratch/source.mzML" -o "$work/archive.zst"
-    "$zstd_bin" -q -d --no-asyncio -f "$work/archive.zst" -o "$work/decoded"
-    cmp "$scratch/source.mzML" "$work/decoded"
-
-    measure "exact-zstd-$suffix-encode" "$zstd_bin" -q -3 "$worker_arg" --no-asyncio -f "$scratch/source.mzML" -o "$work/archive.zst"
-    measure "exact-zstd-$suffix-decode" "$zstd_bin" -q -d --no-asyncio -f "$work/archive.zst" -o "$work/decoded"
-    cmp "$scratch/source.mzML" "$work/decoded"
-    record_row "$rows_exact" "$label" "$thread_class" 'byte exact' \
-        "$mzml_bytes" "$work/archive.zst" \
-        "$output_dir/zebrac/exact-zstd-$suffix-encode.json" \
-        "$output_dir/zebrac/exact-zstd-$suffix-decode.json"
-}
-
-run_xz() {
-    local workers=$1
-    local suffix=$2
-    local label=$3
-    local work="$scratch/xz-$suffix"
-    mkdir -p "$work"
-    cp "$scratch/source.mzML" "$work/source"
-
-    "$xz_bin" -6 -T "$workers" -f -k "$work/source"
-    "$xz_bin" -d -T "$workers" -f -k "$work/source.xz"
-    cmp "$scratch/source.mzML" "$work/source"
-
-    measure "exact-xz-$suffix-encode" "$xz_bin" -q -6 -T "$workers" -f -k "$work/source"
-    measure "exact-xz-$suffix-decode" "$xz_bin" -q -d -T "$workers" -f -k "$work/source.xz"
-    cmp "$scratch/source.mzML" "$work/source"
-    record_row "$rows_exact" "$label" "$suffix / $suffix" 'byte exact' \
-        "$mzml_bytes" "$work/source.xz" \
-        "$output_dir/zebrac/exact-xz-$suffix-encode.json" \
-        "$output_dir/zebrac/exact-xz-$suffix-decode.json"
-}
-
-# MScompress reads the mzML and keeps the spectra; its decoded document is checked through the same
-# Dump V1 converter against the reference dump.
-run_mscompress() {
-    local workers=$1
-    local suffix=$2
-    local label=$3
-    local work="$scratch/mscompress-$suffix"
-    mkdir -p "$work"
-
-    # A peer whose output fails the check is recorded as not measured, and the run goes on.
-    if ! "$mscompress" -t "$workers" "$scratch/source.mzML" "$work/archive.msz" ||
-        ! "$mscompress" -t "$workers" "$work/archive.msz" "$work/decoded.mzML"; then
-        printf '%s\t%s\n' "$label" 'it exited with an error' >>"$failures"
-        return 0
-    fi
-    if ! "$mzarc" dump "$work/decoded.mzML" -o "$work/decoded.bin" >/dev/null 2>"$work/dump.err"; then
-        printf '%s\t%s\n' "$label" "its decoded mzML does not parse ($(head -c 160 "$work/dump.err" | tr '\t\n' '  '))" >>"$failures"
-        return 0
-    fi
-    if ! cmp -s "$scratch/source.bin" "$work/decoded.bin"; then
-        printf '%s\t%s\n' "$label" 'its decoded spectra differ from the source' >>"$failures"
-        return 0
-    fi
-
-    measure "spectra-mscompress-$suffix-encode" "$mscompress" -t "$workers" "$scratch/source.mzML" "$work/archive.msz"
-    measure "spectra-mscompress-$suffix-decode" "$mscompress" -t "$workers" "$work/archive.msz" "$work/decoded.mzML"
-    "$mzarc" dump "$work/decoded.mzML" -o "$work/decoded.bin" >/dev/null
-    cmp "$scratch/source.bin" "$work/decoded.bin"
-    record_row "$rows_spectra" "$label" "$suffix / $suffix" 'Dump V1 exact' \
-        "$mzml_bytes" "$work/archive.msz" \
-        "$output_dir/zebrac/spectra-mscompress-$suffix-encode.json" \
-        "$output_dir/zebrac/spectra-mscompress-$suffix-decode.json"
-}
-
-echo "measuring the whole-document archives"
-run_mzarc_exact
-run_gzip
-run_pigz 1 single 'pigz -6 -p1'
-run_pigz "$threads" "fixed-$threads" "pigz -6 -p$threads [P]"
-run_zstd --single-thread single 'zstd -3 --single-thread' 'single / single'
-run_zstd "-T$threads" "fixed-$threads" "zstd -3 -T$threads [P]" "fixed-$threads / single"
-run_xz 1 single 'xz -6 -T1'
-run_xz "$threads" "fixed-$threads" "xz -6 -T$threads [P]"
-
-echo "measuring the spectra-only archives"
-run_mzarc_spectra
-run_mscompress 1 single 'MScompress -t1'
-run_mscompress "$threads" "fixed-$threads" "MScompress -t$threads [P]"
-run_mzarc_commands
-
-echo "measuring the lossy archives"
-run_mzarc_lossy_document
-run_mzarc_lossy_spectra
-load_end=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown)
-readonly load_end
-
-# Everything the report states about the run, as key-value rows; bench/report.py reads it with the
-# measured rows, and bench/summary.py reads it across inputs.
-{
-    printf 'kind\t%s\n' "$([[ "$sanity" == true ]] && echo sanity || echo benchmark)"
-    printf 'source\t%s\n' "$source_display"
-    printf 'source_name\t%s\n' "$source_name"
-    printf 'mzml_bytes\t%s\n' "$mzml_bytes"
-    printf 'dump_bytes\t%s\n' "$dump_bytes"
-    printf 'spectra\t%s\n' "$spectra"
-    printf 'peaks\t%s\n' "$total_peaks"
-    printf 'ms1\t%s\n' "$ms1_count"
-    printf 'ms2\t%s\n' "$ms2_count"
-    printf 'measured\t%s\n' "$(date --iso-8601=seconds)"
-    printf 'cpu\t%s\n' "$cpu"
-    printf 'host\t%s\n' "$host"
-    printf 'governor\t%s\n' "$cpu_governor"
-    printf 'load_start\t%s\n' "$load_start"
-    printf 'load_end\t%s\n' "$load_end"
-    printf 'samples\t%s\n' "$samples"
-    printf 'threads\t%s\n' "$threads"
-    printf 'mzarc\t%s\n' "$mzarc_version"
-    printf 'commit\t%s\n' "$mzarc_commit"
-    printf 'zig\t%s\n' "$zig_version"
-    printf 'zmz\t%s\n' "$zmz_version"
-    printf 'zebrac\t%s\n' "$zebrac_version"
-    printf 'gzip\t%s\n' "$gzip_version"
-    printf 'pigz\t%s\n' "$pigz_version"
-    printf 'zstd\t%s\n' "$zstd_version"
-    printf 'xz\t%s\n' "$xz_version"
-    printf 'mscompress\tMScompress %s\n' "$mscompress_version"
-    printf 'jq\t%s\n' "$jq_version"
-    printf 'matplotlib\tmatplotlib %s\n' "$matplotlib_version"
-} >"$output_dir/context.tsv"
-
-report_args=("$output_dir")
-if [[ "$sanity" == true ]]; then
-    report_args+=(--sanity)
-fi
-"$python" -I "$repo_root/bench/report.py" "${report_args[@]}"
-echo "report: $output_dir/report.md"
+mkdir -p "$results"
+joined rows.tsv "${labels[@]}" >"$scratch/rows"
+joined files.tsv "${labels[@]}" >"$scratch/files"
+cp "$scratch/rows" "$results/rows.tsv"
+cp "$scratch/files" "$results/files.tsv"
+for label in "${labels[@]}"; do rm -f -- "$cache_dir/$label-$(stat -c %s "${file[$label]}").tsv"; done
+"$python" -I bench/report.py

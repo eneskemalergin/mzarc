@@ -1,421 +1,103 @@
 #!/usr/bin/env bash
+# Checks the installed command: round trips, what it prints and refuses, and its memory.
+#
+#   tools/smoke_test.sh [MZARC]      (default: zig-out/bin/mzarc)
 
 set -euo pipefail
 
-usage() {
-    cat <<'EOF'
-Usage: tools/smoke_test.sh [options]
-
-Options:
-  --fixture FILE   Dump V1 fixture (default: test/fixtures/frozen.bin).
-  --mzarc FILE     mzarc binary (default: zig-out/bin/mzarc).
-  -h, --help       Show this help.
-EOF
-}
-
-repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-fixture="$repo_root/test/fixtures/frozen.bin"
-mzarc="$repo_root/zig-out/bin/mzarc"
-adversarial="$repo_root/test/adversarial"
-mzml_fixture="$repo_root/test/fixtures/small.mzML"
-mzml_expected="$repo_root/test/fixtures/small.bin"
-
-while (($#)); do
-    case "$1" in
-        --fixture)
-            fixture=${2:?missing file after --fixture}
-            shift 2
-            ;;
-        --mzarc)
-            mzarc=${2:?missing file after --mzarc}
-            shift 2
-            ;;
-        -h|--help)
-            usage
-            exit
-            ;;
-        *)
-            echo "error: unknown argument: $1" >&2
-            usage >&2
-            exit 1
-            ;;
-    esac
-done
-
-if [[ ! -x "$mzarc" ]]; then
-    echo "error: mzarc executable not found: $mzarc" >&2
-    exit 1
-fi
-if [[ ! -f "$fixture" ]]; then
-    echo "error: fixture not found: $fixture" >&2
-    exit 1
-fi
-if [[ ! -d "$adversarial" ]]; then
-    echo "error: adversarial corpus not found: $adversarial" >&2
-    exit 1
-fi
-if [[ ! -f "$mzml_fixture" || ! -f "$mzml_expected" ]]; then
-    echo "error: mzML fixture not found: $mzml_fixture" >&2
-    exit 1
-fi
-
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+mzarc=$(realpath "${1:-zig-out/bin/mzarc}")
+small=$PWD/tests/data/small.mzML
+version=$(awk -F'"' '/^ *\.version = / { print $2; exit }' build.zig.zon)
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/mzarc-smoke.XXXXXX")
-cleanup() {
-    # The smoke checks write only plain files directly under the scratch directory.
-    rm -f -- "$scratch"/*
-    rmdir -- "$scratch"
-}
-trap cleanup EXIT
+trap 'rm -f -- "${scratch:?}"/*; rmdir -- "$scratch"' EXIT
+cd "$scratch"
 
-run_quiet() {
-    local label=$1
-    shift
-    local output
-
-    if output=$("$@" 2>&1); then
-        echo "PASS $label"
-        return
-    fi
-    printf '%s\n' "$output" >&2
-    echo "FAIL $label" >&2
-    return 1
+fail() {
+    echo "FAIL $1" >&2
+    [[ ! -s err ]] || cat err >&2
+    exit 1
 }
 
-run_lossy_validation() {
-    local output
-
-    if ! output=$(
-        "$mzarc" validate "$fixture" "$scratch/lossy.bin" --mode=lossy 2>&1
-    ); then
-        printf '%s\n' "$output" >&2
-        echo "FAIL lossy validation" >&2
-        return 1
-    fi
-    if [[ $output != *"mz_quantized_values exact"* || $output != *"nominal half-step 0.000001000 Da plus f64 rounding"* || $output != *"intensity_log1p_max_error"* ]]; then
-        printf '%s\n' "$output" >&2
-        echo "FAIL lossy validation contract" >&2
-        return 1
-    fi
-    echo "PASS lossy validation"
-
-    cp "$scratch/lossy.bin" "$scratch/lossy-invalid.bin"
-    printf '\0\0\0\0\0\0\0\0' | dd \
-        of="$scratch/lossy-invalid.bin" bs=1 seek=28 count=8 conv=notrunc 2>/dev/null
-    if output=$("$mzarc" validate "$fixture" "$scratch/lossy-invalid.bin" --mode=lossy 2>&1); then
-        echo "FAIL lossy validation mismatch" >&2
-        return 1
-    fi
-    if [[ $output != *"FAIL mz_quantized_values"* ]]; then
-        printf '%s\n' "$output" >&2
-        echo "FAIL lossy validation mismatch result" >&2
-        return 1
-    fi
-    echo "PASS lossy validation mismatch"
-}
-
-round_trip() {
-    local mode=$1
-    shift
-    local archive="$scratch/$mode.mzarc"
-    local decoded="$scratch/$mode.bin"
-
-    run_quiet "$mode encode" "$mzarc" encode "$fixture" -o "$archive" "$@"
-    run_quiet "$mode decode" "$mzarc" decode "$archive" -o "$decoded"
-    if [[ $mode == lossy ]]; then
-        run_lossy_validation
-        run_quiet 'lossy explicit quant validation' \
-            "$mzarc" validate "$fixture" "$decoded" --mode=lossy --intensity-quant 16384
-    else
-        run_quiet "$mode validation" "$mzarc" validate "$fixture" "$decoded" "--mode=$mode"
-    fi
-}
-
-check_mzml_dump() {
-    run_quiet 'mzML dump' "$mzarc" dump "$mzml_fixture" -o "$scratch/small.bin"
-    if ! cmp -s "$mzml_expected" "$scratch/small.bin"; then
-        echo "FAIL mzML dump bytes" >&2
-        return 1
-    fi
-    echo "PASS mzML dump bytes"
-
-    # Byte 4000 is inside the second spectrum, after the dump has started writing.
-    head -c 4000 "$mzml_fixture" >"$scratch/truncated.mzML"
-    printf 'keep' >"$scratch/existing.bin"
-    if "$mzarc" dump "$scratch/truncated.mzML" -o "$scratch/existing.bin" >/dev/null 2>&1; then
-        echo "FAIL truncated mzML dump accepted" >&2
-        return 1
-    fi
-    if [[ $(<"$scratch/existing.bin") != keep ]]; then
-        echo "FAIL failed mzML dump replaced its destination" >&2
-        return 1
-    fi
-    echo "PASS truncated mzML dump keeps destination"
-
-    # edge.bin was written by the Pyteomics reference converter from edge.mzML.
-    run_quiet 'mzML dump edge fixture' "$mzarc" dump "$repo_root/test/fixtures/edge.mzML" -o "$scratch/edge.bin"
-    if ! cmp -s "$repo_root/test/fixtures/edge.bin" "$scratch/edge.bin"; then
-        echo "FAIL mzML dump edge fixture bytes" >&2
-        return 1
-    fi
-    echo "PASS mzML dump edge fixture bytes"
-
-    # A malformed charge beside a valid precursor m/z must not change the dump.
-    sed 's#unitName="m/z"/></selectedIon>#unitName="m/z"/><cvParam cvRef="MS" accession="MS:1000041" name="charge state" value="2+"/></selectedIon>#' \
-        "$mzml_fixture" >"$scratch/bad-charge.mzML"
-    if cmp -s "$mzml_fixture" "$scratch/bad-charge.mzML"; then
-        echo "FAIL bad-charge fixture was not derived" >&2
-        return 1
-    fi
-    run_quiet 'mzML dump with a malformed charge' "$mzarc" dump "$scratch/bad-charge.mzML" -o "$scratch/bad-charge.bin"
-    if ! cmp -s "$mzml_expected" "$scratch/bad-charge.bin"; then
-        echo "FAIL malformed charge changed the dump" >&2
-        return 1
-    fi
-    echo "PASS malformed charge keeps the precursor m/z"
-
-    # A finite retention time beyond the f32 range is refused, not written as infinity.
-    sed 's#value="95.25"#value="1e39"#' "$mzml_fixture" >"$scratch/huge-rt.mzML"
-    if cmp -s "$mzml_fixture" "$scratch/huge-rt.mzML"; then
-        echo "FAIL huge-rt fixture was not derived" >&2
-        return 1
-    fi
-    printf 'keep' >"$scratch/existing.bin"
-    expect_rejection 'mzML dump rejects a retention time beyond f32' '' 'Overflow' \
-        "$mzarc" dump "$scratch/huge-rt.mzML" -o "$scratch/existing.bin"
-    if [[ $(<"$scratch/existing.bin") != keep ]]; then
-        echo "FAIL rejected mzML dump replaced its destination" >&2
-        return 1
-    fi
-}
-
-# One spectrum of zero-valued peaks; $2 is the m/z width in bytes (8 for f64, 4 for f32).
-peak_limit_mzml() {
-    local peaks=$1 mz_width=$2 mz_term mz_text intensity_text
-    mz_term='MS:1000523" name="64-bit float'
-    if ((mz_width == 4)); then mz_term='MS:1000521" name="32-bit float'; fi
-    mz_text=$(head -c $((peaks * mz_width)) /dev/zero | base64 | tr -d '\n')
-    intensity_text=$(head -c $((peaks * 4)) /dev/zero | base64 | tr -d '\n')
-    printf '<?xml version="1.0" encoding="utf-8"?>\n<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0"><run id="r"><spectrumList count="1"><spectrum index="0" id="scan=1" defaultArrayLength="%d"><cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/><binaryDataArrayList count="2"><binaryDataArray encodedLength="%d"><cvParam cvRef="MS" accession="%s"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>%s</binary></binaryDataArray><binaryDataArray encodedLength="%d"><cvParam cvRef="MS" accession="MS:1000521" name="32-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>%s</binary></binaryDataArray></binaryDataArrayList></spectrum></spectrumList></run></mzML>\n' \
-        "$peaks" "${#mz_text}" "$mz_term" "$mz_text" "${#intensity_text}" "$intensity_text"
-}
-
-check_mzml_dump_peak_limit() {
-    local limit=524288 width
-    peak_limit_mzml "$limit" 8 >"$scratch/limit.mzML"
-    run_quiet 'mzML dump at the peak limit' "$mzarc" dump "$scratch/limit.mzML" -o "$scratch/limit.bin"
-    if (($(wc -c <"$scratch/limit.bin") != 28 + 12 * limit)); then
-        echo "FAIL mzML dump at the peak limit size" >&2
-        return 1
-    fi
-    for width in 8 4; do
-        peak_limit_mzml $((limit + 1)) "$width" >"$scratch/over.mzML"
-        printf 'keep' >"$scratch/existing.bin"
-        if "$mzarc" dump "$scratch/over.mzML" -o "$scratch/existing.bin" >/dev/null 2>&1; then
-            echo "FAIL mzML dump accepted $((limit + 1)) peaks with $((width * 8))-bit m/z" >&2
-            return 1
-        fi
-        if [[ $(<"$scratch/existing.bin") != keep ]]; then
-            echo "FAIL over-limit mzML dump replaced its destination" >&2
-            return 1
-        fi
-    done
-    echo "PASS mzML dump rejects one peak over the limit"
-}
-
-check_dump_inspect_median() {
-    local output
-    output=$("$mzarc" dump-inspect "$fixture" 2>&1)
-    # The frozen fixture has 1,000 spectra; the mean of the two middle peak counts is 66.5.
-    if [[ $output != *"median peaks per spectrum: 66.5"* ]]; then
-        printf '%s\n' "$output" >&2
-        echo "FAIL dump-inspect median" >&2
-        return 1
-    fi
-    echo "PASS dump-inspect median"
-}
-
-check_mzml_archives() {
-    local source_counts output_counts output
-    run_quiet 'mzML exact encode' "$mzarc" encode "$mzml_fixture" -o "$scratch/exact.mzarc"
-    run_quiet 'mzML exact decode' "$mzarc" decode "$scratch/exact.mzarc" -o "$scratch/exact.mzML"
-    if ! cmp -s "$mzml_fixture" "$scratch/exact.mzML"; then
-        echo "FAIL mzML exact round trip bytes" >&2
-        return 1
-    fi
-    echo "PASS mzML exact round trip bytes"
-
-    run_quiet 'mzML lossy encode' "$mzarc" encode "$mzml_fixture" -o "$scratch/lossy-doc.mzarc" --lossy
-    run_quiet 'mzML lossy decode' "$mzarc" decode "$scratch/lossy-doc.mzarc" -o "$scratch/lossy.mzML"
-    source_counts=$("$mzarc" dump "$mzml_fixture" -o "$scratch/source-dump.bin" | grep -E '^(spectra|total peaks|ms1 count|ms2 count):')
-    output_counts=$("$mzarc" dump "$scratch/lossy.mzML" -o "$scratch/lossy-dump.bin" | grep -E '^(spectra|total peaks|ms1 count|ms2 count):')
-    if [[ $source_counts != "$output_counts" ]]; then
-        echo "FAIL mzML lossy round trip counts" >&2
-        return 1
-    fi
-    echo "PASS mzML lossy round trip counts"
-
-    run_quiet 'mzML lossy bounds validation' \
-        "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump.bin" --mode=mzml-lossy
-    cp "$scratch/lossy-dump.bin" "$scratch/lossy-dump-invalid.bin"
-    # Byte 28 is the first m/z of the first spectrum; zero is neither the source value nor its quantization.
-    printf '\0\0\0\0\0\0\0\0' | dd \
-        of="$scratch/lossy-dump-invalid.bin" bs=1 seek=28 count=8 conv=notrunc 2>/dev/null
-    if "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump-invalid.bin" --mode=mzml-lossy >/dev/null 2>&1; then
-        echo "FAIL mzML lossy bounds validation accepted a changed m/z" >&2
-        return 1
-    fi
-    if "$mzarc" validate "$scratch/source-dump.bin" "$scratch/lossy-dump.bin" --mode=mzml-lossy --intensity-quant 4096 >/dev/null 2>&1; then
-        echo "FAIL mzML lossy bounds validation accepted --intensity-quant" >&2
-        return 1
-    fi
-    echo "PASS mzML lossy bounds validation rejects a changed m/z"
-
-    output=$("$mzarc" inspect "$scratch/lossy-doc.mzarc" 2>&1)
-    if [[ $output != *"kind: source document"* || $output != *"mode: lossy"* ||
-        $output != *"document bytes: $(wc -c <"$scratch/lossy.mzML" | tr -d ' ')"* ]]; then
-        printf '%s\n' "$output" >&2
-        echo "FAIL mzML archive inspect" >&2
-        return 1
-    fi
-    echo "PASS mzML archive inspect"
-    # Inspect restores the whole stream, so a cut archive fails as it does in decode.
-    head -c $(($(wc -c <"$scratch/lossy-doc.mzarc") - 9)) "$scratch/lossy-doc.mzarc" >"$scratch/cut-doc.mzarc"
-    expect_rejection 'mzML archive inspect rejects a truncated archive' '' 'TruncatedInput' \
-        "$mzarc" inspect "$scratch/cut-doc.mzarc"
-
-    if "$mzarc" encode "$mzml_fixture" -o "$scratch/rejected.mzarc" --intensity-quant 4096 >/dev/null 2>&1; then
-        echo "FAIL mzML encode accepted a Dump V1 option" >&2
-        return 1
-    fi
-    echo "PASS mzML encode rejects Dump V1 options"
-}
-
-check_inspect_json_path() {
-    local quoted="$scratch/a\"b.mzarc" output escaped
-    escaped=${quoted//\"/\\\"}
-    run_quiet 'inspect json fixture encode' "$mzarc" encode "$fixture" -o "$quoted"
-    output=$("$mzarc" inspect "$quoted" --json 2>&1)
-    if [[ $output != *"\"file\": \"$escaped\""* ]]; then
-        printf '%s\n' "$output" >&2
-        echo "FAIL inspect json escapes the path" >&2
-        return 1
-    fi
-    run_quiet 'inspect json mzML encode' "$mzarc" encode "$mzml_fixture" -o "$quoted"
-    output=$("$mzarc" inspect "$quoted" --json 2>&1)
-    if [[ $output != *"\"file\":\"$escaped\""* ]]; then
-        printf '%s\n' "$output" >&2
-        echo "FAIL inspect json escapes the mzML archive path" >&2
-        return 1
-    fi
-    echo "PASS inspect json escapes the path"
-}
-
-check_output_is_input() {
-    local copy="$scratch/same.mzML" archive="$scratch/same.mzarc" link="$scratch/same-link.mzML"
-    cp "$mzml_fixture" "$copy"
-    ln -s "$copy" "$link"
-    "$mzarc" encode "$mzml_fixture" -o "$archive" >/dev/null
-    cp "$archive" "$scratch/same-before.mzarc"
-    local -a cases=(
-        "encode|$copy|$copy|--lossy"
-        "encode|$copy|$scratch/./same.mzML|"
-        "encode|$copy|$link|"
-        "dump|$copy|$copy|"
-        "decode|$archive|$archive|"
-    )
-    local entry command input output flag
-    for entry in "${cases[@]}"; do
-        IFS='|' read -r command input output flag <<<"$entry"
-        if "$mzarc" "$command" "$input" -o "$output" ${flag:+"$flag"} >/dev/null 2>&1; then
-            echo "FAIL $command accepted its input as the output: $output" >&2
-            return 1
-        fi
-    done
-    if ! cmp -s "$mzml_fixture" "$copy" || ! cmp -s "$scratch/same-before.mzarc" "$archive"; then
-        echo "FAIL a refused same-path command changed its input" >&2
-        return 1
-    fi
-    echo "PASS commands refuse an output that is the input"
-}
-
-# Runs a command under a 24 MiB address-space limit.
-bounded() {
-    (ulimit -v 24576 && "$@")
-}
-
-# validate, dump-inspect, and inspect hold one record or block at a time, so they still read a
-# dump of 24 fixture copies and its archive under the limit; reading either whole cannot. Only
-# Linux enforces the limit, so other hosts skip the check.
-check_bounded_memory() {
-    local copy
-    if [[ $(uname -s) != Linux ]]; then
-        echo "SKIP bounded memory (the address-space limit needs Linux)"
-        return
-    fi
-    for copy in $(seq 24); do cat "$fixture"; done >"$scratch/large.bin"
-    "$mzarc" encode "$scratch/large.bin" -o "$scratch/large.mzarc" >/dev/null
-    run_quiet 'bounded validate' bounded "$mzarc" validate "$scratch/large.bin" "$scratch/large.bin" --mode=lossless
-    run_quiet 'bounded dump-inspect' bounded "$mzarc" dump-inspect "$scratch/large.bin"
-    run_quiet 'bounded inspect' bounded "$mzarc" inspect "$scratch/large.mzarc" --blocks
-    rm -f -- "$scratch/large.bin" "$scratch/large.mzarc"
-}
-
-# Runs a command that must fail; checks its stdout and stderr separately.
-expect_rejection() {
-    local label=$1 stdout_pattern=$2 stderr_pattern=$3
+# LABEL STATUS TEXT COMMAND... : the command ends with the status and prints the text, on standard
+# output when it succeeds and on standard error when it fails.
+expect() {
+    local label=$1 status=$2 text=$3 got=0
     shift 3
-    if "$@" >"$scratch/rejection.out" 2>"$scratch/rejection.err"; then
-        echo "FAIL $label accepted" >&2
-        return 1
-    fi
-    if [[ $(<"$scratch/rejection.out") != $stdout_pattern || $(<"$scratch/rejection.err") != *"$stderr_pattern"* ]]; then
-        cat "$scratch/rejection.out" "$scratch/rejection.err" >&2
-        echo "FAIL $label output" >&2
-        return 1
-    fi
+    "$@" >out 2>err || got=$?
+    ((got == status)) || fail "$label: exit status $got"
+    if ((status == 0)); then grep -qF -- "$text" out; else grep -qF -- "$text" err && [[ ! -s out ]]; fi || fail "$label: does not print: $text"
     echo "PASS $label"
 }
 
-check_rejections() {
-    local size
-    size=$(wc -c <"$fixture")
-    head -c $((size - 1)) "$fixture" >"$scratch/short.bin"
-    "$mzarc" encode "$fixture" -o "$scratch/fixture.mzarc" >/dev/null
-    head -c 5000 "$scratch/fixture.mzarc" >"$scratch/short.mzarc"
-    expect_rejection 'validate spectrum count mismatch' 'FAIL spectrum_count expected=*' 'ValidationFailed' \
-        "$mzarc" validate "$mzml_expected" "$fixture" --mode=lossless
-    expect_rejection 'validate truncated second dump' '' 'UnexpectedEndOfStream' \
-        "$mzarc" validate "$fixture" "$scratch/short.bin" --mode=lossless
-    expect_rejection 'dump-inspect truncated dump' '' 'UnexpectedEndOfStream' \
-        "$mzarc" dump-inspect "$scratch/short.bin"
-    expect_rejection 'inspect truncated archive' '' 'UnexpectedEndOfStream' \
-        "$mzarc" inspect "$scratch/short.mzarc"
-    # Every argument must be one the command reads, given once, so none changes the output silently.
-    expect_rejection 'encode rejects an unknown option' '' 'unexpected argument --lossyy' \
-        "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" --lossyy
-    expect_rejection 'encode rejects --intensity-quant without --lossy' '' 'applies only with --lossy' \
-        "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" --intensity-quant 4096
-    expect_rejection 'encode rejects a repeated output' '' '-o is given more than once' \
-        "$mzarc" encode "$fixture" -o "$scratch/rejected.mzarc" -o "$scratch/other.mzarc"
-    expect_rejection 'inspect rejects --json with --blocks' '' 'no JSON form' \
-        "$mzarc" inspect "$scratch/fixture.mzarc" --json --blocks
-    expect_rejection 'validate-adversarial rejects a directory without dumps' 'FAIL no .bin files*' 'ValidationFailed' \
-        "$mzarc" validate-adversarial "$repo_root/src"
-    if [[ -e $scratch/rejected.mzarc || -e $scratch/other.mzarc ]]; then
-        echo "FAIL a rejected command wrote an output" >&2
-        return 1
-    fi
+same() {
+    cmp -s "$2" "$3" || fail "$1"
+    echo "PASS $1"
 }
 
-run_quiet 'help' "$mzarc" --help
-check_dump_inspect_median
-check_mzml_dump
-check_mzml_dump_peak_limit
-check_mzml_archives
-check_inspect_json_path
-check_output_is_input
-check_rejections
-check_bounded_memory
-run_quiet 'adversarial lossless round trips' "$mzarc" validate-adversarial "$adversarial"
-round_trip lossless
-round_trip lossy --lossy
+expect 'help' 0 'mzarc encode <input.mzML>' "$mzarc" --help
+expect 'help on a command' 0 'mzarc encode <input.mzML>' "$mzarc" encode --help
+expect 'version' 0 "mzarc $version" "$mzarc" --version
+expect 'no command' 1 'Usage:' "$mzarc"
+expect 'unknown command' 1 'error: unknown command dump' "$mzarc" dump "$small"
+
+expect 'exact encode' 0 'mode: exact' "$mzarc" encode "$small" -o small.mzarc
+expect 'exact inspect' 0 "document bytes: $(wc -c <"$small" | tr -d ' ')" "$mzarc" inspect small.mzarc
+expect 'exact decode' 0 'mode: exact' "$mzarc" decode small.mzarc -o small.mzML
+same 'an exact archive gives the file back' "$small" small.mzML
+cat "$small" | expect 'a pipe as input' 0 "document bytes: $(wc -c <"$small" | tr -d ' ')" "$mzarc" encode /dev/stdin -o piped.mzarc
+same 'a pipe gives the same archive' small.mzarc piped.mzarc
+expect 'lossy encode' 0 'arrays stored as values: 6' "$mzarc" encode --lossy --output lossy.mzarc "$small"
+expect 'lossy decode' 0 'mode: lossy' "$mzarc" decode lossy.mzarc -o lossy.mzML
+cp small.mzarc 'a"b.mzarc'
+expect 'inspect as JSON' 0 '{"file":"a\"b.mzarc","mode":"exact",' "$mzarc" inspect 'a"b.mzarc' --json
+
+expect 'missing output' 1 'encode needs an output' "$mzarc" encode "$small"
+expect 'missing input' 1 'encode needs an input' "$mzarc" encode -o refused
+expect 'missing path' 1 '-o needs a path' "$mzarc" encode "$small" -o
+expect 'repeated output' 1 '-o is given more than once' "$mzarc" encode "$small" -o refused -o refused
+expect 'unknown option' 1 'unexpected argument --lossyy' "$mzarc" encode "$small" -o refused --lossyy
+expect 'option of another command' 1 'unexpected argument --json' "$mzarc" encode "$small" -o refused --json
+expect 'second input' 1 "unexpected argument $small" "$mzarc" encode "$small" "$small" -o refused
+expect 'missing file' 1 'error: missing.mzML: no such file (FileNotFound)' "$mzarc" encode missing.mzML -o refused
+expect 'missing folder' 1 'error: missing/a: its folder does not exist (FileNotFound)' "$mzarc" decode small.mzarc -o missing/a
+expect 'malformed mzML' 1 'xml_rule=' "$mzarc" encode small.mzarc -o refused --lossy
+head -c 1000 small.mzarc >cut.mzarc
+expect 'damaged archive' 1 'error: cut.mzarc: the archive is damaged or cut off (DamagedArchive)' "$mzarc" decode cut.mzarc -o refused
+[[ ! -e refused ]] || fail 'a command that failed wrote its output'
+ln -s small.mzML link.mzML
+for output in small.mzML ./small.mzML link.mzML; do
+    expect "output is the input: $output" 1 'OutputIsInput' "$mzarc" encode small.mzML -o "$output"
+done
+same 'a refused output is unchanged' "$small" small.mzML
+
+# A command that is ended by a signal deletes what it has written. The pipe keeps it waiting for more.
+mkfifo pipe
+exec 3<>pipe
+files=$(ls | wc -l)
+"$mzarc" encode pipe -o small.mzarc 2>err &
+for ((tries = 0; tries < 200 && $(ls | wc -l) == files; tries++)); do sleep 0.05; done
+(($(ls | wc -l) == files + 1)) || fail 'an interrupted encode did not start its output'
+kill -TERM $!
+got=0
+wait $! || got=$?
+exec 3>&-
+((got == 143 && $(ls | wc -l) == files)) || fail "an interrupted encode: exit status $got, files: $(ls | tr '\n' ' ')"
+same 'an interrupted encode leaves only the old output' small.mzarc piped.mzarc
+
+# Every command works in 24 MiB of address space on a file larger than that. Only Linux keeps the limit.
+if [[ $(uname -s) != Linux ]]; then
+    echo 'SKIP memory (needs Linux)'
+    exit
+fi
+awk '/<spectrum index="0"/ { copying = 1 }
+    copying { block = block $0 "\n" }
+    !copying { print }
+    /<\/spectrum>/ && copying { copying = 0; for (i = 0; i < 24000; i++) printf "%s", block }' "$small" >large.mzML
+ulimit -v 24576
+for mode in exact lossy; do
+    expect "$mode encode in 24 MiB" 0 "mode: $mode" "$mzarc" encode large.mzML -o large.mzarc $([[ $mode == exact ]] || echo --lossy)
+    expect "$mode inspect in 24 MiB" 0 "mode: $mode" "$mzarc" inspect large.mzarc
+    expect "$mode decode in 24 MiB" 0 "mode: $mode" "$mzarc" decode large.mzarc -o large.out
+    [[ $mode == lossy ]] || same 'the large file comes back' large.mzML large.out
+done
